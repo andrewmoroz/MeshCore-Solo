@@ -212,6 +212,14 @@ static bool decode(int i, uint16_t* out, int w, int h, bool smooth) {
   return d.begin(i, out, w, h, smooth) && d.step(0) == 1;
 }
 
+static void clearCache() {
+  s_dec.end();
+  s_n = 0;
+  s_page = 0;
+  s_listed = false;
+  memset(s_names, 0, sizeof(s_names));
+}
+
 static void onGridDeleted(lv_event_t* e) {
   uint16_t* px = (uint16_t*)lv_event_get_user_data(e);
   if (px != s_thumbs) { free(px); return; }   // an older grid's
@@ -221,11 +229,18 @@ static void onGridDeleted(lv_event_t* e) {
   s_thumbs = nullptr;
   s_cells = s_next = 0;
 }
-static void onViewDeleted(lv_event_t* e) {
-  (void)e;
+static void detachView() {
+  if (!s_view) return;
   s_view = s_view_img = s_view_bar = s_view_title = s_del_lbl = nullptr;
   lv_image_cache_drop(&s_fdsc);
-  free(s_full);
+  s_full = nullptr;   // deferred onViewDeleted frees the old buffer via user_data
+}
+static void onViewDeleted(lv_event_t* e) {
+  uint16_t* px = (uint16_t*)lv_event_get_user_data(e);
+  if (lv_event_get_current_target_obj(e) != s_view) { free(px); return; }   // an older viewer's
+  s_view = s_view_img = s_view_bar = s_view_title = s_del_lbl = nullptr;
+  lv_image_cache_drop(&s_fdsc);
+  free(px);
   s_full = nullptr;
 }
 
@@ -276,6 +291,12 @@ void UITask::galleryPage(int page) {
 void UITask::buildGallery() {
   using namespace gallery;
   lv_obj_t* body = newScreen(TR("Gallery"), true);
+  if (s_thumbs) {
+    s_dec.end();
+    for (int i = 0; i < s_cells; i++) lv_image_cache_drop(&s_tdsc[i]);
+    s_thumbs = nullptr;   // deferred onGridDeleted still frees the old buffer via user_data
+    s_cells = s_next = 0;
+  }
   lv_obj_set_style_pad_row(body, 4, 0);
   static const char* TABS[] = { TRN("Screenshots"), TRN("Trails"), TRN("Routes"), "" };
   lv_obj_t* tabs = segmented(body, TABS, s_tab, lv_pct(100), theme::TAB_H);
@@ -334,6 +355,11 @@ void UITask::buildGallery() {
     return;
   }
 
+  if (kidModeActive()) {
+    clearCache();
+    noteLabel(list, TR("Disabled"), THEME_FONT_BODY);
+    return;
+  }
   if (!card) { noteLabel(list, TR("No SD card - screenshots are saved on it."), THEME_FONT_BODY); return; }
   if (!s_listed) scan();
   if (s_n == 0) {
@@ -392,7 +418,7 @@ void UITask::buildGallery() {
 // moves meanwhile, took a scroll for a tap on the picture under it.
 void UITask::galleryTick() {
   using namespace gallery;
-  if (!s_thumbs || s_next >= s_cells || s_view) return;
+  if (kidModeActive() || !s_thumbs || s_next >= s_cells || s_view) return;
   lv_indev_t* in = lv_indev_get_next(NULL);
   if (in && lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED) return;
   if (lv_display_get_inactive_time(NULL) < 300 || lv_anim_count_running() > 0) return;   // a scroll coasting
@@ -425,6 +451,7 @@ void UITask::galleryRoute(int slot) {
 }
 
 void UITask::galleryGpx(int idx) {
+  if (kidBlock()) return;
   openMap(true);
   routeImport(idx);   // the list routemap::scanGpx() made for the tab; then the route's card
 }
@@ -432,7 +459,7 @@ void UITask::galleryGpx(int idx) {
 // Screenshot `i` on the whole screen.
 void UITask::galleryOpen(int i) {
   using namespace gallery;
-  if (i < 0 || i >= s_n) return;
+  if (kidModeActive() || i < 0 || i >= s_n) return;
   s_dec.end();   // the view reads into the same rows: that thumbnail starts again after
   if (!s_full) s_full = bigBuf((size_t)SW * SH);
   if (!s_full) { showToast(TR("Out of memory")); return; }
@@ -460,7 +487,7 @@ void UITask::galleryOpen(int i) {
     lv_obj_set_clickable(s_view, true);
     lv_obj_add_event_cb(s_view, onGalleryViewTouch, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(s_view, onGalleryViewTouch, LV_EVENT_RELEASED, NULL);
-    lv_obj_add_event_cb(s_view, gallery::onViewDeleted, LV_EVENT_DELETE, NULL);
+    lv_obj_add_event_cb(s_view, gallery::onViewDeleted, LV_EVENT_DELETE, s_full);
     s_view_img = lv_image_create(s_view);
     lv_obj_set_clickable(s_view_img, false);
     lv_obj_set_pos(s_view_img, 0, 0);
@@ -489,16 +516,28 @@ void UITask::galleryOpen(int i) {
 }
 
 void UITask::galleryStep(int d) {
+  if (kidModeActive()) return;
   const int i = gallery::s_cur + d;
   if (i >= 0 && i < gallery::s_n) galleryOpen(i);
+}
+
+void UITask::galleryClearCache() {
+  gallery::clearCache();
+}
+
+void UITask::galleryDetachView() {
+  gallery::detachView();
 }
 
 void UITask::galleryCloseView() {
   using namespace gallery;
   if (!s_view) return;
-  lv_obj_delete(s_view);   // onViewDeleted frees the picture
-  // Back on the page the one looked at last is on.
-  if (s_changed || s_cur / PAGE != s_page) { s_page = s_cur / PAGE; buildGallery(); }
+  lv_obj_t* v = s_view;
+  const bool rebuild = s_changed || s_cur / PAGE != s_page;
+  detachView();
+  // Back on the page the one looked at last is on (newScreen() deletes old _scr including v).
+  if (rebuild) { s_page = s_cur / PAGE; buildGallery(); }
+  else { lv_obj_set_hidden(v, true); lvport::deleteLater(v); }
 }
 
 void UITask::galleryBack() {
@@ -509,6 +548,7 @@ void UITask::galleryBack() {
 void UITask::galleryViewAction(uint8_t act) {
   using namespace gallery;
   if (act == V_CLOSE) { galleryCloseView(); return; }
+  if (kidBlock()) return;
   if (!tapConfirmed(s_del_lbl, TR("Delete?"))) return;
   char p[48];
   path(s_cur, p, sizeof(p));

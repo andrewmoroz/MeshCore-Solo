@@ -49,6 +49,7 @@
 #include "RepeaterControl.h"
 #include "SosEngine.h"
 #include "SosAlarm.h"
+#include "KidMode.h"
 #include "CoverageRecorder.h"
 #include "BattLearn.h"
 #if FEAT_ROUTES
@@ -84,13 +85,94 @@ public:
 #ifdef HIST_FLASH
     history_log.begin(prefs, &history);
 #endif
+    _kid_was_active = kidModeActive();
+    _kid_last_ch = _kid_was_active && _prefs ? _prefs->kid_channel_idx : NodePrefs::NO_CHANNEL;
+    _kid_last_hash = _kid_was_active && _prefs ? _prefs->kid_channel_hash : 0;
+  }
+
+  // Called on Kid mode activation and on Kid channel reassignment/removal
+  // while active to abort any active SOS silently, stop any ringing incoming
+  // SOS alarm or blocked until-read reminder, tear down in-flight
+  // DM/room/repeater/compass/node-discover/bot-fix engines, drop queued
+  // blocked events, cancel pending DM auto-resends, and clear ephemeral
+  // LiveTrack pins from blocked sources.
+  void onKidModeActivated() {
+    if (!sos.idle()) {
+      sos.stop();
+      holdGps(GPS_FOR_SOS, false);
+      rptctl::rest(_prefs, false);
+      the_mesh.holdAutoAdvert(false);
+      _host->onSosRunning(false);
+    }
+    const bool was_sos_ring = clock.isSosRinging();
+    const bool drop_locator = !locator.kidTargetAllowed();
+    events.dropIf([&](const UiEvent& ev) {
+      if (ev.type == UiEventType::MessageArrived || ev.type == UiEventType::MessageStillUnread) {
+        return ev.kind == UIEventType::channelMessage
+            ? !kidChannelAllowed(ev.idx)
+            : !kidDmAllowed();
+      }
+      if (ev.type == UiEventType::SosSent || ev.type == UiEventType::SosAcked ||
+          ev.type == UiEventType::SosTrialOver || ev.type == UiEventType::SosHeard ||
+          ev.type == UiEventType::SosEnded) {
+        return true;
+      }
+      if (drop_locator && (ev.type == UiEventType::LocatorCrossed || ev.type == UiEventType::LocatorBeep)) {
+        return true;
+      }
+      return was_sos_ring && ev.type == UiEventType::ClockAlert;
+    });
+    if (drop_locator) locator.reset();
+    if (was_sos_ring) clock.endRing();
+    clock.takeSosAnswered();
+    sos_alarm.clear();
+    if (until_read.channel() < 0 || !kidChannelAllowed(until_read.channel())) until_read.stop();
+    node_status.cancel();
+    neighbours.cancel();
+    ping.clear();
+    route.cancel();
+    compass.cancel();
+    rooms.closeAll();
+    admin.disconnect();
+    the_mesh.stopAllConnections();
+    history.cancelPendingDmResends();
+    live_share.track().clear();
+    flow.clear();
+    hop_route.close();
+    coverage.pause();
+    the_mesh.cancelBlockedLocFix();
+    the_mesh.cancelNodeDiscover();
+    if (_host) _host->onKidModeActivated();
+  }
+
+  // Single canonical setter for NodePrefs::kid_mode: updates the flag and
+  // immediately runs synchronous teardown on activation or scope changes.
+  void setKidMode(bool on) {
+    if (!_prefs) return;
+    _prefs->kid_mode = on ? 1 : 0;
+    syncKidMode();
+  }
+
+  // Synchronously run onKidModeActivated() on a false -> true Kid mode edge or
+  // whenever the allowed Kid channel / secret binding changes while active.
+  void syncKidMode() {
+    const bool kid_now = kidModeActive();
+    const uint8_t ch_now = kid_now && _prefs ? _prefs->kid_channel_idx : NodePrefs::NO_CHANNEL;
+    const uint32_t hash_now = kid_now && _prefs ? _prefs->kid_channel_hash : 0;
+    if (kid_now && (!_kid_was_active || ch_now != _kid_last_ch || hash_now != _kid_last_hash)) {
+      onKidModeActivated();
+    }
+    _kid_was_active = kid_now;
+    _kid_last_ch = ch_now;
+    _kid_last_hash = hash_now;
   }
 
   // Driven from the frontend's loop(), before it drains `events`.
   void loop() {
+    syncKidMode();
     // Background delivery: resend pending on-device DMs whose ACK timed out,
     // and finalise the ✗ marker; free DM unread slots the ring no longer backs.
-    history.tickDmResends();
+    history.tickDmResends(kidDmAllowed());
     if (_next_reconcile.due(1000)) {   // a scan of the DM ring per unread sender: not every pass
       dm_unread.reconcile(history);
     }
@@ -113,7 +195,7 @@ public:
     admin.loop();
     rooms.loop();
     if (!sos.idle()) sosLoop();
-    if (coverage.available()) {
+    if (coverage.available() && !kidModeActive() && (!_host || !_host->coverageWorkerBusy())) {
       CoverageRecorder::Fix f;
       bool have = coverageFix(f);
       coverage.tick(have, f, rtc_clock.getCurrentTime());
@@ -273,23 +355,61 @@ public:
   UntilRead      until_read;   // Alerts > Until read
   WaypointModel  waypoints; // saved places, persisted to /waypoints
 
+  // -- Kid mode (ui-core/KidMode.h) ------------------------------------------
+  bool kidModeActive() const { return kidmode::active(_prefs); }
+  bool kidChannelExists() const { return chanctl::kidChannelMatches(_prefs); }
+  uint8_t kidAllowedChannel() const { return kidmode::allowedChannel(_prefs, kidChannelExists()); }
+  bool kidChannelAllowed(int ch_idx) const { return kidmode::channelAllowed(_prefs, ch_idx, kidChannelExists()); }
+  bool kidDmAllowed() const { return kidmode::dmAllowed(_prefs); }
+  kidmode::EnableErr kidCheckEnable() const { return kidmode::checkEnable(_prefs, kidChannelExists()); }
+  int visibleChannelUnread() const {
+    if (!kidModeActive()) return history.getTotalChannelUnread();
+    uint8_t ch = kidAllowedChannel();
+    return ch == NodePrefs::NO_CHANNEL ? 0 : history.chUnread(ch);
+  }
+  uint8_t visibleChannelUnread(int ch_idx) const {
+    return kidChannelAllowed(ch_idx) ? history.chUnread(ch_idx) : 0;
+  }
+  bool visibleChannelUnreadOverflow() const {
+    if (!kidModeActive()) return history.anyChannelUnreadOverflow();
+    uint8_t ch = kidAllowedChannel();
+    return ch != NodePrefs::NO_CHANNEL && history.chUnread(ch) > 0 && history.chUnreadOverflow(ch);
+  }
+  bool visibleChannelUnreadOverflow(int ch_idx) const {
+    return kidChannelAllowed(ch_idx) && history.chUnread(ch_idx) > 0 && history.chUnreadOverflow(ch_idx);
+  }
+
   // ── Unread ────────────────────────────────────────────────────────────────
   // Messages waiting in the companion-app offline queue (0 = the app synced).
-  int     msgCount() const                        { return _queue_len; }
-  int     roomUnread() const                      { return _room_unread; }
+  // In Kid mode, report only the allowed channel's unread count so status LEDs
+  // do not pulse for blocked DMs, rooms, or other channels.
+  int     msgCount() const                        { return kidModeActive() ? visibleChannelUnread() : _queue_len; }
+  int     roomUnread() const                      { return kidModeActive() ? 0 : _room_unread; }
   void    clearRoomUnread()                       { _room_unread = 0; }
   // DM unread, clamped to what the DM ring still holds.
-  int     dmUnreadTotal() const                   { return dm_unread.total(history); }
-  uint8_t dmUnread(const uint8_t* pub_key) const  { return dm_unread.get(history, pub_key); }
-  bool    dmUnreadOverflow(const uint8_t* pub_key) const { return dm_unread.overflow(pub_key); }
-  bool    anyDMUnreadOverflow() const             { return dm_unread.anyOverflow(); }
+  int     dmUnreadTotal() const                   { return kidModeActive() ? 0 : dm_unread.total(history); }
+  uint8_t dmUnread(const uint8_t* pub_key) const  { return kidModeActive() ? 0 : dm_unread.get(history, pub_key); }
+  bool    dmUnreadOverflow(const uint8_t* pub_key) const { return !kidModeActive() && dm_unread.overflow(pub_key); }
+  bool    anyDMUnreadOverflow() const             { return !kidModeActive() && dm_unread.anyOverflow(); }
   void    clearDMUnread(const uint8_t* pub_key)   { dm_unread.clear(pub_key); }
   void    clearAllDMUnread()                      { dm_unread.clearAll(); }
   // Every conversation read: direct, channels, rooms.
   // A key or a touch: someone is there. True when a sound that repeats until
   // read was on: what plays of it is the frontend's to stop.
   bool    userInput() { return until_read.input(millis()); }
-  void    markAllRead() { until_read.stop(); _room_unread = 0; dm_unread.clearAll(); history.clearAllChannelUnread(); }
+  void    clearAllUnread() {
+    until_read.stop();
+    _room_unread = 0; dm_unread.clearAll(); history.clearAllChannelUnread();
+  }
+  void    markAllRead() {
+    until_read.stop();
+    if (kidModeActive()) {
+      uint8_t ch = kidAllowedChannel();
+      if (ch != NodePrefs::NO_CHANNEL) history.setChUnread(ch, 0);
+      return;
+    }
+    _room_unread = 0; dm_unread.clearAll(); history.clearAllChannelUnread();
+  }
   // One conversation deleted, kept copies too. False: not all of it could be
   // (MessageHistory::deleteDms).
   bool    deleteMessages(const uint8_t* pub_key) { clearDMUnread(pub_key); return history.deleteDms(pub_key); }
@@ -314,6 +434,7 @@ public:
   // Send a DM composed on the device and file it (with end-to-end ACK tracking
   // and auto-resend) into the history. False if it couldn't be sent.
   bool sendDirectText(const ContactInfo& to, const char* text) {
+    if (!kidDmAllowed()) return false;
     uint32_t send_ts = rtc_clock.getCurrentTime();
     uint32_t expected_ack = 0, est_timeout = 0;
     if (the_mesh.sendMessage(to, send_ts, 0, text, expected_ack, est_timeout) <= 0) return false;
@@ -332,6 +453,7 @@ public:
   // Send a channel post composed on the device, file it as "Me: …" with the
   // relay marker armed, and treat the channel as read. False if not sent.
   bool sendChannelText(uint8_t channel_idx, const char* text) {
+    if (!kidChannelAllowed(channel_idx)) return false;
     ChannelDetails ch;
     if (!the_mesh.getChannel(channel_idx, ch)) return false;
     if (!the_mesh.sendGroupMessage(rtc_clock.getCurrentTime(), ch.channel,
@@ -349,6 +471,7 @@ public:
   // network), then SosEngine's countdown. All of it ends with stopSos().
   // trial: see SosEngine.h. A real one doesn't wait for a trial to end.
   void startSos(bool trial = false) {
+    if (kidModeActive()) return;
     if (sos.trial() && !trial) sos.stop();
     if (!sos.idle()) return;
     holdGps(GPS_FOR_SOS, true);
@@ -511,18 +634,51 @@ public:
 
   void onQueueSizeChanged(int msgcount) override {
     _queue_len = msgcount;
-    if (msgcount == 0) markAllRead();   // the app drained the queue: nothing is unread any more
+    if (msgcount == 0) clearAllUnread();   // the app drained the queue: nothing is unread any more
   }
 
   void onACKRecv(uint32_t ack_crc) override { history.markDmDelivered(ack_crc); }
   void onAdvertHeard(bool was_flood) override { events.push(UiEventType::AdvertHeard, nullptr, was_flood); }
   void onAdvertPosition(const uint8_t* pub_key, const char* name, int32_t lat_1e6, int32_t lon_1e6) override {
+    if (!kidDmAllowed()) return;
     live_share.onAdvertPosition(pub_key, name, lat_1e6, lon_1e6);
   }
+  bool flowPacketAllowed(const mesh::Packet* pkt, bool is_tx) const {
+    if (!kidModeActive()) return true;
+    if (!pkt) return false;
+    const uint8_t pt = pkt->getPayloadType();
+    // In Kid mode, undecrypted RX group packets only carry a 1-byte hash[0]
+    // (1/256 collision risk with blocked channels); allowed-channel RX packets
+    // are recorded post-decryption inside onChannelMessageRecvEx() instead.
+    // For TX, reject repeater-relayed flood packets (path_len > 0) and verify
+    // the full channel MAC against kidAllowedChannel()'s secret so colliding
+    // blocked/relayed channels cannot leak into PacketFlow.
+    if (is_tx && (pt == PAYLOAD_TYPE_GRP_TXT || pt == PAYLOAD_TYPE_GRP_DATA)) {
+      if (!pkt->isRouteFlood() || pkt->getPathHashCount() > 0) return false;
+      const uint8_t allow = kidAllowedChannel();
+      ChannelDetails ch;
+      if (allow == NodePrefs::NO_CHANNEL ||
+          pkt->payload_len <= 1 + CIPHER_MAC_SIZE ||
+          pkt->payload_len > MAX_PACKET_PAYLOAD ||
+          !the_mesh.getChannel(allow, ch) ||
+          pkt->payload[0] != ch.channel.hash[0]) {
+        return false;
+      }
+      uint8_t tmp[MAX_PACKET_PAYLOAD + 1];
+      return mesh::Utils::MACThenDecrypt(ch.channel.secret, tmp, &pkt->payload[1], pkt->payload_len - 1) > 0;
+    }
+    if (is_tx && pt == PAYLOAD_TYPE_ADVERT) {
+      return pkt->getPathHashCount() == 0 &&
+             pkt->payload_len >= PUB_KEY_SIZE &&
+             the_mesh.self_id.matches(pkt->payload);
+    }
+    return pt == PAYLOAD_TYPE_ADVERT;
+  }
   void onPacketHeard(const mesh::Packet* pkt) override {
-    flow.onHeard(pkt);
+    if (flowPacketAllowed(pkt, false)) flow.onHeard(pkt);
     sig_meter.onHeard(pkt, millis());
-    if (coverage.available() && _prefs && _prefs->cov_on) {
+    if (coverage.available() && !kidModeActive() && _prefs && _prefs->cov_on &&
+        (!_host || !_host->coverageWorkerBusy())) {
       CoverageRecorder::Fix f;
       bool have = coverageFix(f);
       coverage.onPacket(pkt, pkt->getSNR(), radio_driver.getLastRSSI(), have, f, rtc_clock.getCurrentTime());
@@ -537,7 +693,9 @@ public:
     f.acc = hdop10 >= 0 ? (int)((hdop10 + 1) / 2) : -1;
     return true;
   }
-  void onPacketSent(const mesh::Packet* pkt) override { flow.onSent(pkt); }
+  void onPacketSent(const mesh::Packet* pkt) override {
+    if (flowPacketAllowed(pkt, true)) flow.onSent(pkt);
+  }
   bool requestShutdown(bool restart) override { _host->shutdown(restart); return true; }
 
   void onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t txt_type, uint32_t sender_timestamp,
@@ -551,6 +709,8 @@ public:
     // Only chats and rooms have a conversation on the device: text from a
     // repeater or sensor would ring with nothing to open (the app still gets it).
     if (from.type != ADV_TYPE_CHAT && from.type != ADV_TYPE_ROOM) return;
+    // Kid mode disables DMs and rooms on the device (no inbox, unread, wake, or sound).
+    if (!kidDmAllowed()) return;
     if (from.type == ADV_TYPE_ROOM && _room_unread < _queue_len) _room_unread++;
     if (from.type == ADV_TYPE_CHAT) dm_unread.onIncoming(from.id.pub_key);   // before the ring insert below
     UiEvent& ev = pushMessageArrived(from.type == ADV_TYPE_ROOM ? UIEventType::roomMessage : UIEventType::contactMessage,
@@ -569,10 +729,14 @@ public:
   // calls the Ex variant below, so this only serves a caller that doesn't know
   // the slot -- notify, but there's no history ring to file it under.
   void onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) override {
+    if (kidModeActive()) return;
     pushMessageArrived(UIEventType::channelMessage, channel_details.name, -1);
   }
   void onChannelMessageRecvEx(mesh::Packet *pkt, uint8_t channel_idx, ChannelDetails& channel_details,
                               uint32_t timestamp, const char* text) override {
+    // Kid mode disables every channel except kid_channel_idx.
+    if (!kidChannelAllowed(channel_idx)) return;
+    if (kidModeActive()) flow.onHeard(pkt);
     // Our own posts are filed as "Me: ..." and every view reads that prefix as
     // "ours". Someone else named "Me" gets quotes, so theirs stays theirs (a
     // bubble on the left, counted unread).
@@ -656,6 +820,7 @@ public:
   // Login answers go to the admin session when it's the one waiting, else to
   // the room sessions (logins from the messages screen), then the frontend.
   void onRoomLoginResult(const uint8_t* pub_key, bool success, uint8_t permissions) override {
+    if (!kidDmAllowed()) return;
     if (!admin.onLoginResult(pub_key, success, permissions)) {
       rooms.onLoginResult(pub_key, success);
       _host->onRoomLoginResult(pub_key, success, permissions);
@@ -757,6 +922,7 @@ public:
   }
 #endif
   void onAdminReply(const uint8_t* pub_key, const char* text) override {
+    if (!kidDmAllowed()) return;
     admin.onReply(pub_key, text);
     _host->onAdminStateChanged();
   }
@@ -784,6 +950,7 @@ public:
   void onChannelRemoved(uint8_t channel_idx) override {
     history.forgetChannel(channel_idx);   // a channel put in its slot starts empty
     if (chanctl::onRemoved(_prefs, channel_idx)) the_mesh.savePrefs();
+    syncKidMode();
     _host->onChannelRemoved(channel_idx);
   }
   void botSetGPS(bool on) override { _host->botSetGPS(on); }
@@ -856,6 +1023,9 @@ private:
 #endif
 
   Every _next_reconcile;   // loop(): dm_unread against the ring, once a second
+  bool _kid_was_active = false;
+  uint8_t _kid_last_ch = NodePrefs::NO_CHANNEL;
+  uint32_t _kid_last_hash = 0;
   void sosLoop() {
     if (sos.trialOver(millis())) {
       if (!sos.acked()) events.push(UiEventType::SosTrialOver);
@@ -912,6 +1082,7 @@ private:
   // who hears it sees it on their map, in any app; without one it still says
   // the node is there, for whoever homes in on its signal.
   void sosBeacon(SosEngine::Where where, int32_t lat, int32_t lon) {
+    if (kidModeActive()) return;
     if (sos.advertMode() == NodePrefs::SOS_ADVERT_OFF) return;
     the_mesh.advertSos(where != SosEngine::NOWHERE, lat, lon, sos.advertMode() == NodePrefs::SOS_ADVERT_FLOOD);
     sos.markBeacon(millis());
@@ -964,6 +1135,7 @@ private:
   // channel or contact gone isn't).
   void soundUnread() {
     const int ch = until_read.channel();
+    if (kidModeActive() && (ch < 0 || !kidChannelAllowed(ch))) { until_read.stop(); return; }
     const bool on = ch >= 0 ? chanctl::notif(_prefs, (uint8_t)ch) == chanctl::NOTIF_UNTIL_READ
                             : contactctl::notif(_prefs, until_read.key()) == contactctl::NOTIF_UNTIL_READ;
     if (!on) { until_read.stop(); return; }

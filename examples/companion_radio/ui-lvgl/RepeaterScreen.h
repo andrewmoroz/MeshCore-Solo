@@ -21,20 +21,60 @@ static lv_obj_t* s_on_sub = nullptr;       // the Repeater switch's hint
 
 static void onOpenRepeater(lv_event_t* e) { (void)e; s_ui->showRepeater(); }
 static void onRptDropdown(lv_event_t* e) {
-  s_ui->repeaterSet((int)(uintptr_t)lv_event_get_user_data(e), choiceSelected((lv_obj_t*)lv_event_get_target(e)));
+  const int which = (int)(uintptr_t)lv_event_get_user_data(e);
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    using namespace rptview;
+    NodePrefs* p = the_mesh.getNodePrefs();
+    int cur = 0;
+    if (p) {
+      switch (which) {
+        case RP_PRESET: cur = rptctl::currentPreset(p) + 1; break;
+        case RP_SF:     cur = p->repeater_sf >= 5 && p->repeater_sf <= 12 ? p->repeater_sf - 5 : 0; break;
+        case RP_BW:     cur = nearestBwIndex(p->repeater_bw); break;
+        case RP_CR:     cur = p->repeater_cr >= 5 && p->repeater_cr <= 8 ? p->repeater_cr - 5 : 0; break;
+        case RP_HOPS:   cur = p->repeat_max_hops; break;
+        case RP_YIELD:  cur = p->repeat_delay_boost; break;
+        case RP_SNR:    cur = rptctl::snrToChoice(p->repeat_min_snr); break;
+      }
+    }
+    choiceSetSelected(dd, cur);
+    return;
+  }
+  s_ui->repeaterSet(which, choiceSelected(dd));
 }
 static void onRptSwitch(lv_event_t* e) {
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p && p->client_repeat) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
   s_ui->repeaterSet((int)(uintptr_t)lv_event_get_user_data(e),
-                    lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED) ? 1 : 0);
+                    lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0);
 }
 static void onRptNetwork(lv_event_t* e) {
-  s_ui->repeaterSet(rptview::RP_NETWORK, (int)lv_buttonmatrix_get_selected_button((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* m = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    lv_buttonmatrix_clear_button_ctrl_all(m, LV_BUTTONMATRIX_CTRL_CHECKED);
+    lv_buttonmatrix_set_button_ctrl(m, (p && p->repeater_use_profile) ? 1 : 0, LV_BUTTONMATRIX_CTRL_CHECKED);
+    return;
+  }
+  s_ui->repeaterSet(rptview::RP_NETWORK, (int)lv_buttonmatrix_get_selected_button(m));
 }
 static void onRptFreq(lv_event_t* e)   { (void)e; s_ui->radioFreqPopup(true); }
 static void onRptScopes(lv_event_t* e) { (void)e; s_ui->repeaterScopesPopup(); }
 static void onRptScopeSwitch(lv_event_t* e) {
-  s_ui->repeaterScopeSet((uint8_t)(uintptr_t)lv_event_get_user_data(e),
-                         lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
+  const uint8_t idx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    lv_obj_set_state(sw, LV_STATE_CHECKED, p && rptctl::extraScope(p, idx));
+    return;
+  }
+  s_ui->repeaterScopeSet(idx, lv_obj_has_state(sw, LV_STATE_CHECKED));
 }
 
 static void extraScopesSummary(const NodePrefs* p, char* b, int n) {
@@ -120,6 +160,7 @@ void UITask::rebuildRepeater() {
 
 void UITask::repeaterSet(int which, int v) {
   using namespace rptview;
+  if (kidBlock()) { rebuildSoon(&UITask::rebuildRepeater); return; }
   NodePrefs* p = _prefs;
   if (!p) return;
   switch (which) {
@@ -158,6 +199,7 @@ void UITask::repeaterScopesPopup() {
 }
 
 void UITask::repeaterScopeSet(uint8_t i, bool on) {
+  if (kidBlock()) return;
   rptctl::setExtraScope(_prefs, i, on);
   prefsSave();
   char sub[48];

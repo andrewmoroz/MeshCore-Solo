@@ -268,8 +268,13 @@ static void wheelDraw(lv_event_t* e) {
 static void wheelEvent(lv_event_t* e) {
   lv_obj_t* o = lv_event_get_current_target_obj(e);
   Wheel* w = wheelOf(o);
+  const lv_event_code_t code = lv_event_get_code(e);
+  if (code != LV_EVENT_DELETE && s_ui->kidModeActive()) {
+    if (code == LV_EVENT_PRESSED) s_ui->kidBlock();
+    return;
+  }
   lv_indev_t* indev = lv_indev_active();
-  switch (lv_event_get_code(e)) {
+  switch (code) {
     case LV_EVENT_PRESSED:
       lv_anim_delete(o, wheelAnim);
       w->vel = w->drag = 0;
@@ -342,10 +347,23 @@ static void onAlarmWheel(lv_event_t* e) {
   s_ui->setAlarm((int)(uintptr_t)lv_event_get_user_data(e), clockview::wheelValue((lv_obj_t*)lv_event_get_target(e)));
 }
 static void onAlarmSwitch(lv_event_t* e) {
-  s_ui->setAlarm(2, lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED) ? 1 : 0);
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p && p->alarms[clockview::s_alarm].on) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->setAlarm(2, lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0);
 }
 static void onAlarmRepeat(lv_event_t* e) {
-  s_ui->setAlarm(3, choiceSelected((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p) choiceSetSelected(dd, NodePrefs::alarmRepeatIdxForMask(p->alarms[clockview::s_alarm].days));
+    return;
+  }
+  s_ui->setAlarm(3, choiceSelected(dd));
 }
 // The alarms by their times. segmented()'s copy of the texts is the matrix's
 // own, and a time is always as long as the "00:00" it was made with.
@@ -363,12 +381,24 @@ static void onAlarmPickDraw(lv_event_t* e) {
   if (l && !the_mesh.getNodePrefs()->alarms[b->id1].on) l->color = lv_color_hex(theme::TEXT_MUTED);
 }
 static void onAlarmPick(lv_event_t* e) { s_ui->pickAlarm((int)lv_buttonmatrix_get_selected_button((lv_obj_t*)lv_event_get_target(e))); }
-static void onSnoozePick(lv_event_t* e) { s_ui->setAlarm(4, choiceSelected((lv_obj_t*)lv_event_get_target(e))); }
+static void onSnoozePick(lv_event_t* e) {
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p) choiceSetSelected(dd, p->alarm_snooze_idx);
+    return;
+  }
+  s_ui->setAlarm(4, choiceSelected(dd));
+}
 static void onSnoozeStop(lv_event_t* e) { (void)e; s_ui->stopSnooze(); }
 static void onRingSnooze(lv_event_t* e) { (void)e; s_ui->snoozeRing(); }
 static void onTimerWheel(lv_event_t* e) {
-  int v = clockview::wheelValue((lv_obj_t*)lv_event_get_target(e));
-  switch ((uintptr_t)lv_event_get_user_data(e)) {
+  s_ui->setTimerWheel((int)(uintptr_t)lv_event_get_user_data(e), clockview::wheelValue((lv_obj_t*)lv_event_get_target(e)));
+}
+
+void UITask::setTimerWheel(int which, int v) {
+  if (kidBlock()) { rebuildSoon(&UITask::buildClock); return; }
+  switch (which) {
     case 0: clockview::s_timer_h = (uint8_t)v; break;
     case 1: clockview::s_timer_m = (uint8_t)v; break;
     default: clockview::s_timer_s = (uint8_t)v; break;
@@ -686,6 +716,7 @@ void UITask::refreshClock() {
 
 void UITask::clockAction(uint8_t act) {
   using namespace clockview;
+  if (kidBlock()) return;
   if (s_tab == TAB_TIMER) {
     if (_core->clock.isTimerRunning()) _core->clock.stopTimer();
     else {
@@ -708,6 +739,7 @@ void UITask::pickAlarm(int i) {
   buildClock();
 }
 void UITask::stopSnooze() {
+  if (kidBlock()) return;
   _core->clock.cancelSnooze();
   showToast(TR("Alarm stopped"));
   buildClock();
@@ -715,6 +747,7 @@ void UITask::stopSnooze() {
 
 // which: 0 hour, 1 minute, 2 on/off, 3 repeat preset, of the alarm shown; 4 Snooze.
 void UITask::setAlarm(int which, int v) {
+  if (kidBlock()) { rebuildSoon(&UITask::buildClock); return; }
   if (!_prefs) return;
   NodePrefs::Alarm& a = _prefs->alarms[clockview::s_alarm];
   switch (which) {
@@ -773,6 +806,8 @@ void UITask::showRing(const char* text) {
   lv_label_set_text(s_ring_lbl, text);
   lv_obj_set_hidden(s_ring, false);
   lv_obj_move_foreground(s_ring);   // over the lock screen too
+  sosRaiseOverlay();
+  if (_toast) lv_obj_move_foreground(_toast);
 }
 
 void UITask::dismissRing() {
@@ -792,6 +827,10 @@ void UITask::snoozeRing() {
 // A physical button while something rings.
 void UITask::ringKey() {
   if (_core->clock.canSnooze()) snoozeRing(); else dismissRing();
+}
+
+bool UITask::ringOpen() const {
+  return clockview::s_ring && !lv_obj_is_hidden(clockview::s_ring);
 }
 
 void UITask::hideRing() {

@@ -31,6 +31,7 @@ bool MyMesh::addDiscoveredContact(const uint8_t* pub_key, const char* name, uint
 bool MyMesh::deleteContactByKey(const uint8_t* pub_key) {
   ContactInfo* recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
   if (!recipient || !removeContact(*recipient)) return false;
+  stopConnectionForce(pub_key);
   _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE);
   forgetRoomPassword(pub_key);
   if (_listener) _listener->onContactRemoved(pub_key);
@@ -162,6 +163,7 @@ int MyMesh::pruneStaleContacts() {
     if (getContactByIdx(MAX_ANON_CONTACTS + i, ci) && contactIsStale(ci, now, threshold_secs)) {
       ContactInfo* c = lookupContactByPubKey(ci.id.pub_key, PUB_KEY_SIZE);
       if (c && removeContact(*c)) {
+        stopConnectionForce(ci.id.pub_key);
         _store->deleteBlobByKey(ci.id.pub_key, PUB_KEY_SIZE);   // a file each on the ESP32
         if (_listener) _listener->onContactRemoved(ci.id.pub_key);
         removed++;

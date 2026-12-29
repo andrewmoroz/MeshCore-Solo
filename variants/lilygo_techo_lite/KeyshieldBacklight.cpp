@@ -55,12 +55,18 @@ static void aw_set_brightness(uint16_t value) {
   aw_write(AW21009_REG_UPDATE, 0x00);                // latch
 }
 
-void techo_keyshield_backlight_toggle() {
-  static bool inited = false;
-  static bool on = false;
-  if (!inited) { aw_init(); inited = true; }
-  on = !on;
+static bool s_bl_inited = false;
+static bool s_bl_on = false;
+
+void techo_keyshield_backlight_set(bool on) {
+  if (!on && !s_bl_inited) { s_bl_on = false; return; }
+  if (!s_bl_inited) { aw_init(); s_bl_inited = true; }
+  s_bl_on = on;
   aw_set_brightness(on ? AW21009_ON_LEVEL : 0);
+}
+
+void techo_keyshield_backlight_toggle() {
+  techo_keyshield_backlight_set(!s_bl_on);
 }
 
 #endif

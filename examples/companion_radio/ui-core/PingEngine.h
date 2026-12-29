@@ -1,4 +1,5 @@
 #pragma once
+#include "KidMode.h"
 // Ping engine: one on-device ping in flight at a time (MyMesh::sendPing), its
 // result (RTT + SNR both ways) kept after the in-flight slot is released so the
 // view can keep showing it. The reply arrives through MyMesh's ping callback,
@@ -15,6 +16,7 @@ public:
   void begin(NodePrefs* prefs) { _prefs = prefs; instance() = this; }
 
   StartResult start(const uint8_t* pub_key) {
+    if (!kidmode::dmAllowed(_prefs)) return SEND_FAILED;
     if (!pub_key || !takeSlot()) return BUSY;
 
     _active = true;
@@ -42,6 +44,7 @@ public:
   // `width` (1, 2 or 4) bytes. The reply carries the SNR at every hop, kept
   // after the slot is released (hopCount() / hopSnrX4()).
   StartResult startTrace(const uint8_t* path, uint8_t hops, uint8_t width) {
+    if (!kidmode::dmAllowed(_prefs)) return SEND_FAILED;
     if (!path || !takeSlot()) return BUSY;
     _active = true;
     _tag = 0;
@@ -87,6 +90,7 @@ private:
   }
 
   void handleResult(uint32_t tag, int16_t snr_out_x4, int16_t snr_back_x4, uint32_t rtt_ms) {
+    if (!kidmode::dmAllowed(_prefs)) { clear(); return; }
     if (_active && _tag == tag) {
       _snr_out_x4 = snr_out_x4;
       _snr_back_x4 = snr_back_x4;

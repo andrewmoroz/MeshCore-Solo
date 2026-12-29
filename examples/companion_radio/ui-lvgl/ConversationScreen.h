@@ -104,6 +104,7 @@ static void onChatFilter(lv_event_t* e) {   // (chatFilterChoice) the other one 
 
 void UITask::openRoom(const uint8_t* pub_key) {
   using namespace convview;
+  if (kidBlock()) return;
   ContactInfo ci;
   if (!MessageHistory::contactByPrefix(pub_key, ci)) return;
   switch (_core->rooms.open(ci)) {
@@ -139,6 +140,7 @@ void UITask::roomLoginPopup(const uint8_t* pub_key) {
 
 void UITask::roomLoginDone(bool ok) {
   using namespace convview;
+  if (ok && kidBlock()) { navClosePopup(); return; }
   ContactInfo ci;
   if (!ok || !_nav_ta || !MessageHistory::contactByPrefix(s_login_key, ci)) { navClosePopup(); return; }
   bool sent = _core->rooms.login(ci, lv_textarea_get_text(_nav_ta));
@@ -155,7 +157,7 @@ void UITask::roomPoll() {
   if (o == RoomSessions::NONE) return;
   bool mine = s_login_wait && memcmp(key, s_login_key, 4) == 0;
   if (mine) s_login_wait = false;
-  bool picking = (_screen == SCR_CHATS || _screen == SCR_HOME) && !_nav_overlay && !locked();   // where it was tapped
+  bool picking = (_screen == SCR_CHATS || _screen == SCR_HOME) && !_nav_overlay && !locked() && !kidModeActive();   // where it was tapped
   if (o == RoomSessions::LOGGED_IN) {
     showToast(TR("Logged in"), 1200);
     if (mine && picking) { _core->clearRoomUnread(); openDM(s_login_key); }
@@ -172,6 +174,7 @@ void UITask::roomPoll() {
 
 void UITask::conversationMenu(const uint8_t* pub_key) {
   using namespace convview;
+  if (kidBlock()) return;
   ContactInfo ci;
   if (!MessageHistory::contactByPrefix(pub_key ? pub_key : _thread_key, ci)) return;
   memcpy(s_key, ci.id.pub_key, PUB_KEY_SIZE);
@@ -206,6 +209,7 @@ void UITask::conversationMenu(const uint8_t* pub_key) {
 static void onDeleteWhat(lv_event_t* e) { s_ui->deletePicked((uint8_t)(uintptr_t)lv_event_get_user_data(e)); }
 void UITask::deletePopup(int ch, const uint8_t* pub_key) {
   using namespace convview;
+  if (kidBlock()) return;
   char title[48], name[33] = "";
   if (ch >= 0) {
     ChannelDetails cd;
@@ -224,6 +228,7 @@ void UITask::deletePopup(int ch, const uint8_t* pub_key) {
 }
 void UITask::deletePicked(uint8_t what) {
   using namespace convview;
+  if (kidBlock()) { navClosePopup(); return; }
   const bool ok = s_del_ch >= 0 ? _core->deleteChannel(s_del_ch, what) : _core->deleteContact(s_del_key, what);
   navClosePopup();
   if (!ok) {
@@ -244,6 +249,7 @@ void UITask::deletePicked(uint8_t what) {
 }
 
 void UITask::conversationNotif(int v) {
+  if (kidBlock()) return;
   if (!_prefs || v < 0 || v > 2) return;
   contactctl::setNotif(_prefs, convview::s_key, (uint8_t)v);
   prefsSave();
@@ -251,6 +257,7 @@ void UITask::conversationNotif(int v) {
 
 void UITask::conversationAction(uint8_t act) {
   using namespace convview;
+  if (kidBlock()) { navClosePopup(); return; }
   ContactInfo ci;
   if (!MessageHistory::contactByPrefix(s_key, ci)) { navClosePopup(); return; }
   switch (act) {
@@ -495,6 +502,7 @@ void UITask::messageAction(uint8_t act, lv_obj_t* lbl) {
     const char* typed = lv_textarea_get_text(_compose_ta);
     if (typed[0] && strcmp(typed, text) != 0 && !tapConfirmed(lbl, TR("Replace?"))) return;
   }
+  if (act == M_TARGET && kidBlock()) return;
   navClosePopup();
   if (act == M_REPLY && _compose_ta) {
     char pre[40];
@@ -528,6 +536,7 @@ void UITask::messageAction(uint8_t act, lv_obj_t* lbl) {
     if (!_core->hop_route.show(reply, own, lat, lon, m.channel ? nullptr : _thread_key, m.from)) return;
     if (_core->hop_route.points() == 0) { showToast(TR("None of its hops has a position")); _core->hop_route.close(); return; }
     _map_nodes = true;   // the nodes map (openMap(false)), with the route's bar
+    _route_pick = false;
     _route_show = true;
     showMap(false);
     routeMapFrame();
@@ -537,6 +546,7 @@ void UITask::messageAction(uint8_t act, lv_obj_t* lbl) {
 // ── Filters ───────────────────────────────────────────────────────────────────
 
 void UITask::toggleChatFilter(uint8_t which) {
+  if (kidBlock()) { if (_screen == SCR_CONTACTS) buildContacts(); else refreshChats(); return; }
   if (!_prefs) return;
   switch (which) {
     case CF_CHANNELS: _prefs->ch_fav_only ^= 1; break;

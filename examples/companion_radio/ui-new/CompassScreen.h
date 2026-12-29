@@ -336,7 +336,11 @@ class CompassScreen : public UIScreen {
 
 public:
   CompassScreen(UITask* task) : _task(task) {}
-  void onShow() override {}
+  void onShow() override {
+#if HAS_COMPASS
+    if (_calibrating) { _cal.end(); _calibrating = false; }
+#endif
+  }
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
@@ -358,10 +362,15 @@ public:
 #if HAS_COMPASS
     if (_calibrating) {
       if (c == KEY_CANCEL) { _cal.end(); _calibrating = false; return true; }
-      if (c == KEY_ENTER && _cal.done()) { _cal.restart(savePrefs); return true; }
+      if (c == KEY_ENTER && _cal.done()) {
+        if (_task->kidBlock()) { _cal.end(); _calibrating = false; return true; }
+        _cal.restart(savePrefs);
+        return true;
+      }
       return true;
     }
     if (c == KEY_ENTER && compass().present()) {
+      if (_task->kidBlock()) return true;
       _cal.begin(compass(), savePrefs);
       _calibrating = true;
       return true;

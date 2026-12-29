@@ -62,6 +62,7 @@ void UITask::setKeyboardVisible(bool show) {
     lv_obj_set_hidden(_keyboard, false);
     fieldFocus(_compose_ta, true);
   } else {
+    kb::closePopup();
     lv_obj_set_hidden(_keyboard, true);
     fieldFocus(_compose_ta, false);
   }
@@ -96,7 +97,7 @@ void UITask::threadOpenAt(int first) {
 // its first unread (the typed text kept, the keyboard down); else just the
 // fresh content.
 void UITask::reopenThreadIfUnread() {
-  bool unread = _thread_is_channel ? _core->history.chUnread(_thread_channel) > 0 : _core->dmUnread(_thread_key) > 0;
+  bool unread = _thread_is_channel ? _core->visibleChannelUnread(_thread_channel) > 0 : _core->dmUnread(_thread_key) > 0;
   if (!unread || _nav_overlay) { refreshThread(); return; }
   char typed[MSG_TEXT_BUF] = "";
   if (_compose_ta) textfit::copy(typed, sizeof(typed), lv_textarea_get_text(_compose_ta));
@@ -108,6 +109,7 @@ void UITask::reopenThreadIfUnread() {
 }
 
 void UITask::openChannel(uint8_t channel_idx) {
+  if (!_core->kidChannelAllowed(channel_idx)) { kidBlock(); return; }
   _thread_is_channel = true;
   _thread_channel = channel_idx;
   MessageHistory& h = _core->history;
@@ -118,6 +120,7 @@ void UITask::openChannel(uint8_t channel_idx) {
 }
 
 void UITask::openDM(const uint8_t* pub_key) {
+  if (!_core->kidDmAllowed()) { kidBlock(); return; }
   _thread_is_channel = false;
   memset(_thread_key, 0, sizeof(_thread_key));
   ContactInfo c;
@@ -471,6 +474,7 @@ static int noteMsgLocation(int r, const char* text, const char* sender) {
 }
 
 void UITask::messageLocationAction(int idx, bool save) {
+  if (kidBlock()) return;
   if (idx < 0 || idx >= s_msg_loc_n) return;
   const MsgLoc& m = s_msg_locs[idx];
   if (save) {

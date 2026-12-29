@@ -43,8 +43,13 @@ static const uint32_t CHUNK = 12 * 1024;
 static const uint32_t COV_AUTO_RETRY_MS = 30UL * 60 * 1000;   // after a failed try, on its own
 static const int MAX_FILES = 8;                                // one batch
 
-enum State : uint8_t { IDLE, CONNECTING, UPLOADING, DONE, FAILED };
-static volatile uint8_t s_state = IDLE;
+enum State : uint8_t { IDLE, CONNECTING, UPLOADING, DONE, FAILED, CANCELLED };
+static uint8_t s_state = IDLE;
+static bool s_cancel = false;
+static uint8_t loadState() { return __atomic_load_n(&s_state, __ATOMIC_ACQUIRE); }
+static void storeState(uint8_t st) { __atomic_store_n(&s_state, st, __ATOMIC_RELEASE); }
+static bool loadCancel() { return __atomic_load_n(&s_cancel, __ATOMIC_ACQUIRE); }
+static void storeCancel(bool v) { __atomic_store_n(&s_cancel, v, __ATOMIC_RELEASE); }
 static char s_msg[96] = "";              // the last batch's outcome, for the page
 static char s_files[MAX_FILES][CoverageRecorder::NAME_LEN + 4];
 static int s_nfiles = 0;
@@ -52,12 +57,12 @@ static volatile int s_file_i = 0;        // the file going now
 static volatile uint32_t s_sent_b = 0, s_size_b = 0;
 static uint32_t s_since = 0;             // WiFi connect start
 static Every s_next_auto;         // no try on its own before this (millis)
-static bool s_we_joined = false;         // the WiFi was brought up for this: let go after
 
 static bool sdReady() { return lvport::mountStorage(); }
 
 #if COVUP_SUPPORTED
-static TaskHandle_t s_task = nullptr;
+static bool s_running = false;
+static bool isRunning() { return __atomic_load_n(&s_running, __ATOMIC_ACQUIRE); }
 
 static long jsonNum(const char* b, const char* key, long dflt) {
   char pat[24];
@@ -71,8 +76,9 @@ static bool jsonTrue(const char* b, const char* key) {
   return strstr(b, pat) != nullptr;
 }
 
-// One file. 1 sent (or already there), 0 a network error (try later), -1 refused.
+// One file. 1 sent (or already there), 0 a network error (try later), -1 refused, -2 cancelled.
 static int sendFile(HTTPClient& http, NetworkClientSecure& tls, const CoverageRecorder& rec, const char* fname, char* buf) {
+  if (loadCancel()) return -2;
   char path[96];
   snprintf(path, sizeof(path), "%s/%s", DIR, fname);
   FILE* f = fopen(path, "r");
@@ -90,6 +96,7 @@ static int sendFile(HTTPClient& http, NetworkClientSecure& tls, const CoverageRe
   }
   s_size_b = size;
   s_sent_b = 0;
+  if (loadCancel()) { fclose(f); return -2; }
   char name[CoverageRecorder::NAME_LEN];
   snprintf(name, sizeof(name), "%.*s", CoverageRecorder::NAME_LEN - 1, fname);
 
@@ -106,6 +113,7 @@ static int sendFile(HTTPClient& http, NetworkClientSecure& tls, const CoverageRe
     ans = code > 0 ? http.getString() : String();
     http.end();
   }
+  if (loadCancel()) { fclose(f); return -2; }
   if (code < 0) { fclose(f); textfit::fmt(s_msg, sizeof(s_msg), TR("Network: %s"), HTTPClient::errorToString(code).c_str()); return 0; }
   if (code != 200) { fclose(f); textfit::fmt(s_msg, sizeof(s_msg), TR("%s refused (%d): %.40s"), name, code, ans.c_str()); return code >= 500 ? 0 : -1; }
   if (!jsonr::findStr(ans.c_str(), "id", id, sizeof(id))) { fclose(f); textfit::copy(s_msg, sizeof(s_msg), TR("Unexpected answer from the map")); return 0; }
@@ -116,6 +124,7 @@ static int sendFile(HTTPClient& http, NetworkClientSecure& tls, const CoverageRe
   // move it on; a server that keeps saying the same offset is given up on.
   int resyncs = 0;
   while (got < size) {
+    if (loadCancel()) { fclose(f); return -2; }
     if (fseek(f, got, SEEK_SET) != 0) { fclose(f); textfit::fmt(s_msg, sizeof(s_msg), TR("Can't read %s"), fname); return -1; }
     size_t n = fread(buf, 1, CHUNK, f);
     if (got + n < size) {   // cut after the last whole row
@@ -130,6 +139,7 @@ static int sendFile(HTTPClient& http, NetworkClientSecure& tls, const CoverageRe
       ans = code > 0 ? http.getString() : String();
       http.end();
     }
+    if (loadCancel()) { fclose(f); return -2; }
     if (code < 0) { fclose(f); textfit::fmt(s_msg, sizeof(s_msg), TR("Network: %s"), HTTPClient::errorToString(code).c_str()); return 0; }
     long r = jsonNum(ans.c_str(), "received", -1);
     if (code == 409 && r >= 0) {   // the server says where it is
@@ -144,6 +154,7 @@ static int sendFile(HTTPClient& http, NetworkClientSecure& tls, const CoverageRe
     s_sent_b = got;
   }
   fclose(f);
+  if (loadCancel()) return -2;
 
   // End: the server cleans the rows and adds them to the map.
   snprintf(url, sizeof(url), "%s/api/coverage/%s/end", BASE, id);
@@ -153,11 +164,14 @@ static int sendFile(HTTPClient& http, NetworkClientSecure& tls, const CoverageRe
     ans = code > 0 ? http.getString() : String();
     http.end();
   }
+  if (loadCancel()) return -2;
   if (code < 0) { textfit::fmt(s_msg, sizeof(s_msg), TR("Network: %s"), HTTPClient::errorToString(code).c_str()); return 0; }
   if (code != 200) { textfit::fmt(s_msg, sizeof(s_msg), TR("%s refused (%d): %.40s"), name, code, ans.c_str()); return code >= 500 ? 0 : -1; }
   textfit::fmt(s_msg, sizeof(s_msg), TR("Sent %s: %ld rows kept, %ld areas"), name, jsonNum(ans.c_str(), "rows", 0), jsonNum(ans.c_str(), "cells", 0));
   return 1;
 }
+
+static CoverageRecorder::HomeZone s_home = { 0, 0, 0 };
 
 static void task(void* arg) {
   CoverageRecorder* rec = (CoverageRecorder*)arg;
@@ -175,11 +189,13 @@ static void task(void* arg) {
     http.setConnectTimeout(10000);
     http.setTimeout(20000);
     http.setUserAgent("MeshCore-Solo-MatterMap");
-    for (int i = 0; i < s_nfiles; i++) {
+    for (int i = 0; i < s_nfiles && !loadCancel(); i++) {
       s_file_i = i;
       // The home zone may have been set since the file was written: its rows
       // there go first (the first try only -- a resumed one sends the same bytes).
-      if (rec->scrubForUpload(s_files[i]) < 0) {   // never sent with its home rows
+      const int sr = rec->scrubForUpload(s_files[i], s_home, &s_cancel);
+      if (sr == -2 || loadCancel()) break;
+      if (sr < 0) {   // never sent with its home rows
         textfit::fmt(s_msg, sizeof(s_msg), TR("%s: couldn't take the home zone out - is the card full?"), s_files[i]);
         refused++;
         continue;
@@ -189,6 +205,7 @@ static void task(void* arg) {
       snprintf(path, sizeof(path), "%s/%s", DIR, s_files[i]);
       if (stat(path, &st) != 0) { rec->moveDone(s_files[i], true); continue; }   // home rows only: nothing left to send
       int r = sendFile(http, tls, *rec, s_files[i], buf);
+      if (r == -2 || loadCancel()) break;
       if (r == 0) { net_err = true; break; }
       rec->moveDone(s_files[i], r > 0);
       if (r > 0) sent++; else refused++;
@@ -196,17 +213,28 @@ static void task(void* arg) {
   }
   lvport::netLetGo();   // the connection is closed by now
   free(buf);
-  if (!net_err && s_nfiles > 1 && !refused) textfit::fmt(s_msg, sizeof(s_msg), TRP("Sent %d file", "Sent %d files", sent), sent);
-  s_state = net_err || refused ? FAILED : DONE;
-  s_task = nullptr;
+  const bool cancelled = loadCancel();
+  if (cancelled) s_msg[0] = '\0';
+  else if (!net_err && s_nfiles > 1 && !refused) textfit::fmt(s_msg, sizeof(s_msg), TRP("Sent %d file", "Sent %d files", sent), sent);
+  __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
+  storeState(cancelled ? CANCELLED : (net_err || refused ? FAILED : DONE));
   vTaskDelete(nullptr);
 }
+#else
+static bool isRunning() { return false; }
 #endif
 
 }  // namespace covup
 
 // Something holds the WiFi for the upload.
-bool UITask::coverageBusy() const { return covup::s_state == covup::CONNECTING || covup::s_state == covup::UPLOADING; }
+bool UITask::coverageBusy() const {
+  const uint8_t st = covup::loadState();
+  return st == covup::CONNECTING || st == covup::UPLOADING;
+}
+
+bool UITask::coverageWorkerBusy() const {
+  return coverageBusy() || covup::isRunning();
+}
 
 void UITask::coverageBegin() {
   uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };   // the sim
@@ -222,26 +250,31 @@ void UITask::coverageBegin() {
 // "Upload now", or on its own (auto). False when it can't start (said why, when asked).
 bool UITask::coverageUpload(bool asked) {
   using namespace covup;
+  if (kidModeActive()) { if (asked) kidBlock(); return false; }
 #ifdef SOLO_TEST_HOOKS
   if (asked) showToast(TR("A test build uploads nothing"));
   return false;
 #endif
 #if COVUP_SUPPORTED
-  if (coverageBusy() || s_task) return false;
+  if (coverageWorkerBusy()) return false;
   if (asked) _core->coverage.finishNow();
   s_nfiles = _core->coverage.pending(s_files, MAX_FILES);
   if (s_nfiles == 0) { if (asked) showToast(TR("Nothing to upload")); return false; }
   char ssid[33], pass[65];
   if (!lvport::wifiAllowed()) { if (asked) showToast(TR("WiFi is off - Settings > WiFi")); return false; }
   if (!lvport::loadWifi(ssid, sizeof(ssid), pass, sizeof(pass))) { if (asked) showToast(TR("Pick a WiFi network first - Settings > WiFi"), 3000); return false; }
-  if (mapview::s_dl.active() || otaBusy()) { if (asked) showToast(TR("WiFi busy (a download or an update) - try later")); return false; }
+  if (wifiInUse()) { if (asked) showToast(TR("WiFi busy (a download or an update) - try later")); return false; }
   s_msg[0] = '\0';
   s_file_i = 0;
   s_sent_b = 0;
   s_size_b = 0;
   crashlog::note("cov upload %d", s_nfiles);
-  if (lvport::netState() == lvport::NET_UP) { s_we_joined = false; coverageStartTask(); }
-  else { s_we_joined = true; lvport::netBegin(ssid, pass); s_state = CONNECTING; s_since = millis(); }
+  _wifi_claiming = true;
+  wifiPreemptPassive();
+  if (lvport::netState() == lvport::NET_UP) { coverageStartTask(); }
+  else { storeCancel(false); lvport::netBegin(ssid, pass); storeState(CONNECTING); s_since = millis(); }
+  _wifi_claiming = false;
+  if (loadState() == FAILED) wifiReleaseIfIdle();
   return true;
 #else
   (void)asked;
@@ -253,78 +286,136 @@ bool UITask::coverageUpload(bool asked) {
 void UITask::coverageStartTask() {
 #if COVUP_SUPPORTED
   using namespace covup;
-  s_state = UPLOADING;
+  s_home = _core->coverage.homeZone();
+  storeCancel(false);
+  __atomic_store_n(&s_running, true, __ATOMIC_RELEASE);
+  storeState(UPLOADING);
   // Idle priority, as the firmware update (OtaScreen.h) and the tile fetch.
   lvport::netHold();
-  if (xTaskCreatePinnedToCore(task, "covup", 12288, &_core->coverage, tskIDLE_PRIORITY, &s_task, 0) != pdPASS) {
-    s_task = nullptr;
+  if (xTaskCreatePinnedToCore(task, "covup", 12288, &_core->coverage, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
+    __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
     lvport::netLetGo();
     textfit::copy(s_msg, sizeof(s_msg), TR("Out of memory (upload task)"));
-    s_state = FAILED;
+    storeState(FAILED);
   }
 #endif
+}
+
+// Abort an in-flight WiFi join or upload worker when Kid mode activates or WiFi turns off.
+void UITask::coverageCancelPending() {
+  using namespace covup;
+  const uint8_t st = loadState();
+  if (st == UPLOADING) {
+    storeCancel(true);
+    return;
+  }
+  storeCancel(false);
+  if (st != IDLE) {
+    storeState(IDLE);
+    s_msg[0] = '\0';
+    wifiReleaseIfIdle();
+  }
 }
 
 // Every loop pass: the WiFi join, the end of a batch, the tries on its own.
 void UITask::coverageTick() {
   using namespace covup;
   if (!_prefs || !_core->coverage.available()) return;
+  uint8_t st = loadState();
+  if ((kidModeActive() || !lvport::wifiAllowed() || lvport::wifiSavedCount() == 0) && (st == CONNECTING || st == UPLOADING)) {
+    coverageCancelPending();
+  }
   static Every next;
   if (!next.due(500)) return;
-  if (s_state == CONNECTING) {
+  st = loadState();
+  if (st == CONNECTING) {
     int ns = lvport::netState();
     if (ns == lvport::NET_UP) coverageStartTask();
     else if (ns == lvport::NET_FAILED || millis() - s_since > 20000) {
-      lvport::netEnd();
       textfit::copy(s_msg, sizeof(s_msg), TR("WiFi: can't connect"));
-      s_state = FAILED;
+      storeState(FAILED);
+      wifiReleaseIfIdle();
     }
-  } else if (s_state == DONE || s_state == FAILED) {
-    crashlog::note("cov %s", s_state == DONE ? "sent" : "failed");
-    if (s_we_joined && !wifiInUse() && !mapview::s_dl.liveNet() && !_wifi_scanning) lvport::netEnd();
-    s_we_joined = false;
-    s_next_auto.in(s_state == FAILED ? COV_AUTO_RETRY_MS : 60000);
-    s_state = IDLE;   // the page's status line below says how it went
-  } else if (s_state == IDLE && _prefs->cov_auto && s_next_auto.due(60000)) {   // looked again in a minute (a file finished meanwhile)
-    if (_core->coverage.pending(nullptr, 0) > 0 && !wifiInUse() && !_wifi_scanning) coverageUpload(false);
+  } else if (st == DONE || st == FAILED || st == CANCELLED) {
+    const bool was_cancelled = st == CANCELLED || loadCancel();
+    storeCancel(false);
+    storeState(IDLE);   // the page's status line below says how it went
+    wifiReleaseIfIdle();
+    if (was_cancelled) {
+      s_msg[0] = '\0';
+    } else {
+      crashlog::note("cov %s", st == DONE ? "sent" : "failed");
+      s_next_auto.in(st == FAILED ? COV_AUTO_RETRY_MS : 60000);
+    }
+  } else if (!kidModeActive() && st == IDLE && _prefs->cov_auto && s_next_auto.due(60000)) {   // looked again in a minute (a file finished meanwhile)
+    if (_core->coverage.pending(nullptr, 0) > 0 && !wifiAnyUser()) coverageUpload(false);
   }
   // The page's live line while it's open.
   if (_screen == SCR_SETTINGS_NAV && _settings_page == PG_COVERAGE && _cov_status) {
-    char st[256];
-    coverageStatusText(st, sizeof(st));
-    lv_label_set_text(_cov_status, st);
+    char st_txt[256];
+    coverageStatusText(st_txt, sizeof(st_txt));
+    lv_label_set_text(_cov_status, st_txt);
   }
 }
 
 void UITask::coverageStatusText(char* st, size_t n) {
   using namespace covup;
+  const uint8_t cur = loadState();
   CoverageRecorder::Status s = _core->coverage.status();
-  int pend = s.storage ? _core->coverage.pending(nullptr, 0) : 0;
+  int pend = (s.storage && !coverageWorkerBusy()) ? _core->coverage.pending(nullptr, 0) : 0;
   int o = 0;
   auto end = [&]() { if (o >= (int)n) o = (int)n - 1; };   // cut: what follows adds nothing
   if (!s.storage) o += textfit::copy(st + o, n - o, TR("No SD card: nothing is recorded."));
-  else if (!_prefs->cov_on) o += textfit::copy(st + o, n - o, TR("Not recording."));
+  else if (!_prefs->cov_on || kidModeActive()) o += textfit::copy(st + o, n - o, TR("Not recording."));
   else if (s.home) o += textfit::copy(st + o, n - o, TR("In the home zone: not recording here."));
   else if (!s.fix_ok) o += textfit::copy(st + o, n - o, TR("Waiting for a GPS fix."));
   else o += textfit::fmt(st + o, n - o, TR("Recording: %lu points, %lu KB."), (unsigned long)s.rows, (unsigned long)(s.bytes / 1024));
   end();
-  if (s_state == CONNECTING) o += textfit::fmt(st + o, n - o, "\n%s", TR("Connecting to WiFi..."));
-  else if (s_state == UPLOADING)
+  if (cur == CONNECTING) o += textfit::fmt(st + o, n - o, "\n%s", TR("Connecting to WiFi..."));
+  else if (cur == UPLOADING)
     o += textfit::fmt(st + o, n - o, TR("\nUploading %d of %d: %lu of %lu KB"), s_file_i + 1, s_nfiles,
                   (unsigned long)(s_sent_b / 1024), (unsigned long)(s_size_b / 1024));
   else if (pend) o += textfit::fmt(st + o, n - o, TRP("\n%d file waiting to upload.", "\n%d files waiting to upload.", pend), pend);
   end();
-  if (s_msg[0] && s_state != UPLOADING) snprintf(st + o, n - o, "\n%s", s_msg);
+  if (s_msg[0] && cur != UPLOADING) snprintf(st + o, n - o, "\n%s", s_msg);
 }
 
 // ── The page ─────────────────────────────────────────────────────────────────
 static void onCovSwitch(lv_event_t* e) {
-  s_ui->coverageSet(0, lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED) ? 1 : 0);
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p && p->cov_on) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->coverageSet(0, lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0);
 }
 static void onCovAuto(lv_event_t* e) {
-  s_ui->coverageSet(1, lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED) ? 1 : 0);
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p && p->cov_auto) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->coverageSet(1, lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0);
 }
-static void onCovRadius(lv_event_t* e) { s_ui->coverageSet(2, choiceSelected((lv_obj_t*)lv_event_get_target(e))); }
+static void onCovRadius(lv_event_t* e) {
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p) choiceSetSelected(dd, p->cov_home_r % NodePrefs::COV_HOME_COUNT);
+    return;
+  }
+  if (s_ui->coverageWorkerBusy()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p) choiceSetSelected(dd, p->cov_home_r % NodePrefs::COV_HOME_COUNT);
+    s_ui->showToast(TR("Uploading - try again when it's done"));
+    return;
+  }
+  s_ui->coverageSet(2, choiceSelected(dd));
+}
 static void onCovHome(lv_event_t* e)   { (void)e; s_ui->coverageHomePopup(); }
 static void onCovHomePick(lv_event_t* e) { s_ui->coverageHomePick((int)(uintptr_t)lv_event_get_user_data(e)); }
 static void onCovUpload(lv_event_t* e) { (void)e; s_ui->coverageUpload(true); }
@@ -332,7 +423,13 @@ static void onCovClear(lv_event_t* e)  { (void)e; s_ui->coverageClear(); }
 static lv_obj_t* s_cov_clear_lbl = nullptr;
 
 void UITask::coverageSet(int what, int v) {
+  if (kidBlock()) { if (_screen == SCR_SETTINGS_NAV) rebuildSoon(&UITask::rebuildSchemaSettings); return; }
   if (!_prefs) return;
+  if (what == 2 && coverageWorkerBusy()) {
+    showToast(TR("Uploading - try again when it's done"));
+    if (_screen == SCR_SETTINGS_NAV) rebuildSoon(&UITask::rebuildSchemaSettings);
+    return;
+  }
   if (what == 0) { _prefs->cov_on = (uint8_t)v; _core->coverage.apply(); }
   else if (what == 1) _prefs->cov_auto = (uint8_t)v;
   else _prefs->cov_home_r = (uint8_t)v;
@@ -344,7 +441,7 @@ void UITask::coverageSet(int what, int v) {
 // The home zone set, moved or grown: the rows already on the card inside it
 // go now. During an upload the task does it file by file before sending.
 void UITask::coverageScrubHome() {
-  if (coverageBusy()) return;
+  if (coverageWorkerBusy()) return;
   const int n = _core->coverage.scrubHome();
   if (n <= 0) return;
   char t[48];
@@ -354,7 +451,8 @@ void UITask::coverageScrubHome() {
 
 // Delete everything recorded, after a second tap. What the map has stays.
 void UITask::coverageClear() {
-  if (coverageBusy()) { showToast(TR("Uploading - try again when it's done")); return; }
+  if (kidBlock()) return;
+  if (coverageWorkerBusy()) { showToast(TR("Uploading - try again when it's done")); return; }
   if (!tapConfirmed(s_cov_clear_lbl, TR("Tap again to delete"))) return;
   if (!_core->coverage.clearAll()) { showToast(TR("No SD card")); return; }
   covup::s_msg[0] = '\0';
@@ -365,6 +463,8 @@ void UITask::coverageClear() {
 enum : int { COVHOME_HERE, COVHOME_CLEAR, COVHOME_WP0 = 100 };
 
 void UITask::coverageHomePopup() {
+  if (kidBlock()) return;
+  if (coverageWorkerBusy()) { showToast(TR("Uploading - try again when it's done")); return; }
   lv_obj_t* list = scrollList(navPopupPanel(TR("Home"), true));
   int32_t lat, lon;
   uint32_t age;
@@ -383,6 +483,8 @@ void UITask::coverageHomePopup() {
 }
 
 void UITask::coverageHomePick(int code) {
+  if (kidBlock()) { navClosePopup(); return; }
+  if (coverageWorkerBusy()) { navClosePopup(); showToast(TR("Uploading - try again when it's done")); return; }
   if (!_prefs) return;
   int32_t lat = 0, lon = 0;
   uint32_t age;

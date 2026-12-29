@@ -15,6 +15,7 @@
 #include "../TextFit.h"
 #include <Utils.h>
 #include "Favourites.h"
+#include "KidMode.h"
 #include "../i18n/I18n.h"
 
 namespace chanctl {
@@ -48,7 +49,9 @@ static int freeSlot() {
 
 static bool exists(int idx) {
   ChannelDetails ch;
-  return idx >= 0 && idx < MAX_GROUP_CHANNELS && the_mesh.getChannel(idx, ch) && ch.name[0];
+  if (idx < 0 || idx >= MAX_GROUP_CHANNELS || !the_mesh.getChannel(idx, ch) || !ch.name[0]) return false;
+  for (uint8_t b : ch.channel.secret) if (b) return true;
+  return false;
 }
 
 // Exactly 32 hex chars -> 16-byte secret (zero-padded to ChannelDetails'
@@ -200,6 +203,26 @@ static void setMelody(NodePrefs* p, uint8_t idx, uint8_t slot) {
   if (slot == 2) p->ch_notif_melody_2 |= m; else p->ch_notif_melody_2 &= ~m;
 }
 
+static inline void setKidChannel(NodePrefs* p, uint8_t slot) {
+  static_assert(sizeof(ChannelDetails().channel.secret) == kidmode::SECRET_LEN, "secret size mismatch");
+  if (!p) return;
+  ChannelDetails ch;
+  if (slot < MAX_GROUP_CHANNELS && exists(slot) && the_mesh.getChannel(slot, ch)) {
+    p->kid_channel_idx = slot;
+    p->kid_channel_hash = kidmode::secretHash(ch.channel.secret);
+  } else {
+    p->kid_channel_idx = NodePrefs::NO_CHANNEL;
+    p->kid_channel_hash = 0;
+  }
+}
+
+static inline bool kidChannelMatches(const NodePrefs* p) {
+  if (!p || p->kid_channel_idx >= MAX_GROUP_CHANNELS) return false;
+  ChannelDetails ch;
+  if (!exists(p->kid_channel_idx) || !the_mesh.getChannel(p->kid_channel_idx, ch)) return false;
+  return kidmode::secretMatches(p, ch.channel.secret);
+}
+
 static bool favourite(const NodePrefs* p, uint8_t idx) { return p && (p->ch_fav_bitmask & (1ULL << idx)); }
 
 // The channels a list shows, in order: out[] gets the slot numbers, the count
@@ -207,11 +230,14 @@ static bool favourite(const NodePrefs* p, uint8_t idx) { return p && (p->ch_fav_
 // channel with the newest message first (channels without one after those,
 // in slot order), or by name. Stable, so equal rows keep their slot order.
 static int order(const NodePrefs* p, const MessageHistory& hist, uint8_t* out, bool fav_only) {
+  const bool kid_on = kidmode::active(p);
+  const uint8_t kid_ch = kid_on && kidChannelMatches(p) ? p->kid_channel_idx : NodePrefs::NO_CHANNEL;
   int n = 0;
   for (int i = 0; i < MAX_GROUP_CHANNELS; i++) {
     ChannelDetails ch;
     if (!the_mesh.getChannel(i, ch) || ch.name[0] == '\0') continue;
-    if (fav_only && !favourite(p, i)) continue;
+    const bool keep_kid = kid_on && (uint8_t)i == kid_ch;
+    if (fav_only && (kid_on ? !keep_kid : !favourite(p, i))) continue;
     out[n++] = (uint8_t)i;
   }
   const bool fav_first = !p || p->fav_sort;
@@ -224,13 +250,15 @@ static int order(const NodePrefs* p, const MessageHistory& hist, uint8_t* out, b
     int left = n;
     for (int j = 0; j < hist.chHistCount() && left > 0; j++) {
       uint8_t c = hist.chAtPos(hist.chHistPosNewest(j)).ch_idx;
+      if (kid_on && c != kid_ch) continue;
       if (c < MAX_GROUP_CHANNELS && rank[c] == 0xFFFF) { rank[c] = (uint16_t)j; left--; }
     }
   }
   // true when a goes before b
   auto before = [&](uint8_t a, uint8_t b) {
     if (fav_first) {
-      bool fa = favourite(p, a), fb = favourite(p, b);
+      bool fa = (!kid_on || a == kid_ch) && favourite(p, a);
+      bool fb = (!kid_on || b == kid_ch) && favourite(p, b);
       if (fa != fb) return fa;
     }
     if (mode == 1) return rank[a] < rank[b];
@@ -284,7 +312,7 @@ static uint8_t scopeFromRow(int row) {
 // CONTRACT: every NodePrefs field that keys on a channel index is cleared
 // here, so a channel re-added at a freed slot can't inherit the old one's
 // settings. Adding such a field: clear it below (and mark it in NodePrefs.h).
-// Covers bot_channel_idx / bot_ch2_idx, loc_share_channel_idx, ch_notif_melody_*,
+// Covers bot_channel_idx / bot_ch2_idx, loc_share_channel_idx, kid_channel_idx, ch_notif_melody_*,
 // ch_notif_override / ch_notif_muted / ch_notif_until_read, ch_fav_bitmask, ch_no_save, sos_ch_mask, favourite dial
 // slots, ch_scope_idx. True when something changed (caller saves).
 static bool onRemoved(NodePrefs* p, uint8_t idx) {
@@ -298,6 +326,12 @@ static bool onRemoved(NodePrefs* p, uint8_t idx) {
   if (p->loc_share_channel_idx == idx) {
     if (p->loc_share_target_type == 0) p->loc_share_enabled = 0;
     p->loc_share_channel_idx = NodePrefs::NO_CHANNEL;
+    changed = true;
+  }
+  // Fail closed: deleting the kid-mode channel leaves kid_mode on with NO_CHANNEL.
+  if (p->kid_channel_idx == idx) {
+    p->kid_channel_idx = NodePrefs::NO_CHANNEL;
+    p->kid_channel_hash = 0;
     changed = true;
   }
   uint64_t m = 1ULL << idx;

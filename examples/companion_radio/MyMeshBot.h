@@ -210,6 +210,7 @@ bool MyMesh::botActionsFrom(const ContactInfo* c) const {
 }
 
 void MyMesh::tryBotReplyDM(const ContactInfo& from, const char* text, uint8_t hops) {
+  if (!kidmode::dmAllowed(&_prefs)) return;
   if (from.type != ADV_TYPE_CHAT) return;
   if (!(_prefs.bot_enabled && _prefs.bot_reply_dm[0])) return;
   if (!botDmSenderAllowed(from)) return;
@@ -249,6 +250,7 @@ int MyMesh::botChSlotFor(uint8_t channel_idx) const {
 }
 
 void MyMesh::tryBotReplyChannel(uint8_t channel_idx, const char* text, uint8_t hops) {
+  if (!kidChannelAllowedOnMesh(*this, channel_idx)) return;
   // A channel bot's Enable is that target's own on/off switch — independent
   // of bot_enabled (the DM tab's Enable), matching how the commands paths and
   // the tabbed BotScreen UI already treat DM/channel/room as separate targets.
@@ -306,6 +308,7 @@ void MyMesh::tryBotReplyChannel(uint8_t channel_idx, const char* text, uint8_t h
 // NodePrefs::bot_room_prefix's doc comment) — otherwise sendMessage() still
 // "succeeds" locally but the server silently drops the unauthorized post.
 void MyMesh::tryBotReplyRoom(const ContactInfo& from, const uint8_t* sender_prefix, const char* text, uint8_t hops) {
+  if (!kidmode::dmAllowed(&_prefs)) return;
   if (from.type != ADV_TYPE_ROOM) return;
   // bot_room_enabled is this target's own on/off switch — independent of
   // bot_enabled, same reasoning as tryBotReplyChannel above.
@@ -557,6 +560,7 @@ int MyMesh::botScanCommands(const char* body, uint8_t hops, uint32_t ts, char* o
 // the per-contact throttle still applies. Returns true when at least one command
 // was found (replied or throttled), so the caller skips the trigger-reply path.
 bool MyMesh::tryBotCommand(const ContactInfo& from, const char* text, uint8_t hops) {
+  if (!kidmode::dmAllowed(&_prefs)) return false;
   if (!_prefs.bot_commands_enabled) return false;
   if (from.type != ADV_TYPE_CHAT) return false;
   if (!botDmSenderAllowed(from)) return false;
@@ -589,6 +593,7 @@ bool MyMesh::tryBotCommand(const ContactInfo& from, const char* text, uint8_t ho
 // broadcast to everyone on the channel, so unlike DM commands it respects quiet
 // hours and uses the global per-channel cooldown (shared with the trigger reply).
 bool MyMesh::tryBotChannelCommand(uint8_t channel_idx, const char* text, uint8_t hops) {
+  if (!kidChannelAllowedOnMesh(*this, channel_idx)) return false;
   const int slot = botChSlotFor(channel_idx);
   if (slot < 0) return false;
   const NodePrefs::BotCh b = _prefs.botCh(slot);
@@ -627,6 +632,7 @@ bool MyMesh::tryBotChannelCommand(uint8_t channel_idx, const char* text, uint8_t
 // room (visible to every member), so it respects quiet hours and the shared
 // per-room cooldown, unlike the DM command path's private-pull exemption.
 bool MyMesh::tryBotRoomCommand(const ContactInfo& from, const uint8_t* sender_prefix, const char* text, uint8_t hops) {
+  if (!kidmode::dmAllowed(&_prefs)) return false;
   if (from.type != ADV_TYPE_ROOM) return false;
   if (!(_prefs.bot_commands_room && _prefs.bot_room_enabled &&
         memcmp(from.id.pub_key, _prefs.bot_room_prefix, NodePrefs::FAVOURITE_PREFIX_LEN) == 0))
@@ -704,6 +710,17 @@ void MyMesh::startLocFix(uint8_t dest_type, const uint8_t* pub_key, uint8_t chan
   if (_listener) _listener->botHoldGPS(true);
 }
 
+void MyMesh::cancelBlockedLocFix() {
+  if (!_loc_fix.active) return;
+  const bool allowed = _loc_fix.dest_type == LOCFIX_DEST_CHANNEL
+      ? kidChannelAllowedOnMesh(*this, _loc_fix.channel_idx)
+      : kidmode::dmAllowed(&_prefs);
+  if (!allowed) {
+    if (_listener) _listener->botHoldGPS(false);
+    _loc_fix.active = false;
+  }
+}
+
 // !gps fix state machine, ticked every MyMesh::loop() while _loc_fix.active.
 // Phase 1 (acquire): wait for a valid fix good enough to trust -- HDOP (fix
 // geometry) when the provider exposes it, satellite count as a cruder
@@ -761,6 +778,8 @@ void MyMesh::tickLocFix() {
 // the same cooldown timestamps/counters on success so subsequent trigger/
 // command replies stay correctly throttled afterward.
 void MyMesh::sendLocFixResult(const char* msg) {
+  if (_loc_fix.dest_type == LOCFIX_DEST_CHANNEL ? !kidChannelAllowedOnMesh(*this, _loc_fix.channel_idx)
+                                                : !kidmode::dmAllowed(&_prefs)) return;
   uint32_t ts = getRTCClock()->getCurrentTime();
   if (_loc_fix.dest_type == LOCFIX_DEST_CHANNEL) {
     ChannelDetails ch;

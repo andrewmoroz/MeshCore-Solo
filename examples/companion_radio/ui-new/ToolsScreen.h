@@ -39,6 +39,14 @@ public:
   // Opens a tool and moves it to the front of the recent list. from_home: the
   // tool's Back returns to Home instead of this list.
   static void run(UITask* task, Action a, bool from_home = false) {
+    if (task->kidModeActive() && (a == ACT_ADMIN || a == ACT_FLASHLIGHT
+#ifdef SOLO_HWTEST
+        || a == ACT_HWTEST
+#endif
+    )) {
+      task->showKidLocked();
+      return;
+    }
     task->setToolFromHome(from_home);
     int k = 0;   // where it was, or the last place: what drops off
     while (k < RECENT_MAX - 1 && s_recent[k] != a) k++;

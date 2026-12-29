@@ -279,6 +279,18 @@ static const int KB_PH_LEN     = 30;  // max placeholder string length incl. nul
                                        // CLI-command candidate (AdminScreen), not just the short {x} tokens
 static const int KB_PH_VISIBLE = 3;   // items shown at once in overlay
 
+// Compact external keyboard (Cardputer ADV / CardKB Compact) dequeue-time tokens:
+// translated in UITask::loop() against the live keyboard state so burst-queued
+// bytes (e.g. Enter + "1234" + Enter on e-ink) never read stale enqueue-time
+// visibility/PIN state, never bypass alarm/SOS dismissal, and work in unlock ABC.
+static constexpr char KEY_KB_PIN_ENTER     = 0x06;
+static constexpr char KEY_KB_COMPACT_ENTER = 0x11;
+static constexpr char KEY_KB_COMPACT_TAB   = 0x12;
+static constexpr char KEY_KB_COMPACT_LEFT  = 0x13;
+static constexpr char KEY_KB_COMPACT_UP    = 0x14;
+static constexpr char KEY_KB_COMPACT_DOWN  = 0x15;
+static constexpr char KEY_KB_COMPACT_RIGHT = 0x16;
+
 struct KeyboardWidget;
 // Optional hook: if set, called right before the placeholder picker opens so
 // the caller can repopulate the list contextually (e.g. AdminScreen's CLI
@@ -317,6 +329,7 @@ struct KeyboardWidget {
   // One-button boards (ui-new/OneButton.h): the strip instead of the grid --
   // see stripKey(). Set by UITask every loop.
   bool one_button = false;
+  bool four_button = false;
   int8_t strip_sel = 0;     // the item under the cursor
   int8_t strip_group = -1;  // a letter group open (its letters on the strip), or -1
   // A turn of the ring glides (OLED), as Home's page turn: +1 on, -1 back, 0 at rest.
@@ -331,6 +344,9 @@ struct KeyboardWidget {
   // keeps it on for a whole run of capitals instead.
   bool caps_lock = false;
   bool _physical_t9_input = false;
+  bool pin_typed = false;       // set on physical digit typing in PIN mode; cleared by PIN-pad arrows/Enter
+  bool pin_allow_empty = false; // true for optional-empty PIN fields (e.g. BT PIN "6 digits, or none")
+  bool pin_navigated = false;   // true once PIN-pad arrows moved off initial cell (Enter picks grid cell)
   const char* input_mode_hint = nullptr;
   bool hide_keyboard_grid = false;
   // Set by render() every time it's actually called; UITask clears it before
@@ -340,15 +356,15 @@ struct KeyboardWidget {
   // which screen (Messages/Bot/Settings/Admin/...) currently owns it.
   bool _visible = false;
   void beginFrame() { _visible = false; }
+  void markVisible() { _visible = true; }
   bool isVisible() const { return _visible; }
+
+  // True while no placeholder/accent popup or cursor-reposition sub-mode is active.
+  bool inPlainState() const { return !_ph_menu.active && !cursor_mode && !accent_active; }
 
   // True while the plain letter/symbol grid is the active input surface --
   // showing, no placeholder/accent popup open, not mid cursor-reposition.
-  // Used by CardKB's Compact-mode handling (UITask::pollCardKB()) to tell
-  // "grid navigation" apart from every other state arrows/Enter already mean
-  // something else in (those all render their own visible feedback, so they
-  // don't need Compact's special-casing).
-  bool inPlainGridState() const { return isVisible() && !_ph_menu.active && !cursor_mode && !accent_active; }
+  bool inPlainGridState() const { return isVisible() && inPlainState(); }
 
   char _ph_buf[KB_PH_MAX][KB_PH_LEN];
   int  _ph_count;
@@ -484,6 +500,9 @@ struct KeyboardWidget {
     caps_lock = false;
     pin_kb_mask_enabled = false;
     pin_mode = false;
+    pin_typed = false;
+    pin_allow_empty = false;
+    pin_navigated = false;
     strip_sel = 0;
     strip_group = -1;
     strip_dir = 0;
@@ -502,14 +521,37 @@ struct KeyboardWidget {
     _ph_count = 0;
     addPlaceholder("{loc}");
     addPlaceholder("{time}");
+    _visible = true;
   }
 
   // Open keyboard in PIN mode
-  void beginPin(const char* initial = "", int max = PIN_MAX_LEN, bool mask = false, const char* label = nullptr) {
+  void beginPin(const char* initial = "", int max = PIN_MAX_LEN, bool mask = false,
+                const char* label = nullptr, bool allow_empty = false) {
     begin(initial, max);
     pin_mode = true;
     prompt = label;
     pin_kb_mask_enabled = mask; // Mask input of number field
+    pin_allow_empty = allow_empty;
+  }
+
+  void clearPinBuffer() {
+    memset(buf, 0, sizeof(buf));
+    len = 0;
+    cursor_pos = 0;
+    page = row = col = 0;
+    strip_sel = 0;
+    strip_group = -1;
+    caps = caps_lock = false;
+    t9_cell = -1;
+    t9_cycle = 0;
+    alt_code = -1;
+    alt_step = 0;
+    alt_end = 0;
+    cursor_mode = false;
+    accent_active = false;
+    _ph_menu.active = false;
+    pin_typed = false;
+    pin_navigated = false;
   }
 
   // Insert one UTF-8 codepoint (a grid cell's own glyph, or a picked accent
@@ -537,6 +579,7 @@ struct KeyboardWidget {
   // source sends the case, so no Shift/caps-lock is applied. The keypads
   // (KeyShield, Simpson) send finished letters, taken as they are.
   void insertTyped(char c) {
+    if (isPin()) { pin_typed = true; pin_navigated = false; }
     t9_cell = -1;   // otherwise a same-cell T9 tap within KB_T9_TIMEOUT_MS would
                     // overwrite this character instead of inserting a new one
     char one[5] = { c, '\0' };
@@ -721,6 +764,7 @@ struct KeyboardWidget {
     t9_cell = -1;   // finalize any pending multi-tap cycle -- the pick below moves the
                     // cursor, so a later same-cell tap must not "continue" onto it
     if (_ph_refresh) _ph_refresh(*this, _ph_refresh_ctx);   // contextual repopulate, if wired up
+    if (_ph_count == 0) return;
     _ph_menu.begin(i18n::tr(_ph_title), KB_PH_VISIBLE);
     for (int i = 0; i < _ph_count; i++) _ph_menu.addItem(_ph_buf[i]);
   }
@@ -773,11 +817,28 @@ struct KeyboardWidget {
     const int lh = display.getLineHeight(), cw = display.getCharWidth();
     const int pitch = cw + 3;
     const int y = sep_y - lh;              // digits on the last preview line
+    const int slots = len + (len < max_len ? 1 : 0);
+    const int slots_w = slots > 0 ? (slots * pitch - 3) : 0;
+    const int hint_w = input_mode_hint ? display.getTextWidth(input_mode_hint) : 0;
     int title_y = y - lh - 1;
     if (title_y < 0) title_y = 0;
-    if (prompt && title_y + lh <= y) display.drawTextCentered(display.width() / 2, title_y, prompt);
-    const int slots = len + (len < max_len ? 1 : 0);
-    int x = display.width() / 2 - (slots * pitch - 3) / 2;
+    int x = display.width() / 2 - slots_w / 2;
+    if (prompt) {
+      if (title_y + lh <= y) {
+        display.drawTextCentered(display.width() / 2, title_y, prompt);
+      } else {
+        // Single-line preview (e.g. 250x122 e-ink at 2x scale): keep prompt on the
+        // left and PIN slots right-aligned on the same line so errors/steps never vanish.
+        const int pad = 2;
+        const int right_res = hint_w > 0 ? (hint_w + 3) : 0;
+        x = display.width() - slots_w - pad - right_res;
+        if (x < 0) x = 0;
+        const int max_pw = x - pad * 2;
+        if (max_pw > 0 && (display.getTextWidth(prompt) <= max_pw || max_pw >= display.getTextWidth("...")))
+          display.drawTextEllipsized(pad, y, max_pw, prompt);
+      }
+    }
+    const int digits_right = x + slots_w;
     for (int i = 0; i < slots; i++, x += pitch) {
       if (i == len) { display.fillRect(x, y + lh - 2, cw, display.sepH()); continue; }   // next digit goes here
       if (pin_kb_mask_enabled) {
@@ -787,6 +848,12 @@ struct KeyboardWidget {
         display.setCursor(x, y);
         display.print(d);
       }
+    }
+    // Simpson keypad FN mode cue (Ctl/abc/ABC/123): stays visible on PIN screens
+    // even while the unlocked render loop suppresses transient alert overlays.
+    if (input_mode_hint && hint_w > 0 && digits_right + 2 + hint_w <= display.width()) {
+      display.setCursor(display.width() - hint_w - 1, y);
+      display.print(input_mode_hint);
     }
   }
 
@@ -817,7 +884,7 @@ struct KeyboardWidget {
     // A tall screen (the 4.2" panel: 20 lines) gives the keys half a line more each.
     const int key_lh    = display.height() >= 18 * lh ? lh * 3 / 2 : lh;
     const bool hide_grid = hide_keyboard_grid && !isPin();
-    const int kb_h      = hide_grid ? lh : (compact_ui ? (KB_T9_ROWS + 1) * lh : (rows + 1) * key_lh);
+    const int kb_h      = hide_grid ? lh : ((compact_ui && !isPin()) ? (KB_T9_ROWS + 1) * lh : (rows + 1) * key_lh);
     const int preview_h = display.height() - kb_h - display.sepH();
     const int prev_lines = (preview_h / lh) > 1 ? (preview_h / lh) : 1;
     const int sep_y   = prev_lines * lh;
@@ -1216,7 +1283,11 @@ struct KeyboardWidget {
   // as they expand): a key that would take it there is undone. Shortening is
   // always let through, even while over (a {loc} that grew since).
   Result handleInput(char c) {
-    if (sent_limit <= 0 || isPin()) return handleKey(c);
+    if (sent_limit <= 0 || isPin()) {
+      Result r = handleKey(c);
+      if (r == DONE || r == CANCELLED) _visible = false;
+      return r;
+    }
     char was[KB_MAX_LEN + 1];
     memcpy(was, buf, len + 1);
     const int was_len = len, was_cur = cursor_pos, before = sentNow();
@@ -1228,6 +1299,7 @@ struct KeyboardWidget {
       cursor_pos = was_cur;
       t9_cell = -1;   // a T9 cycle would otherwise go on replacing the char before it
     }
+    if (r == DONE || r == CANCELLED) _visible = false;
     return r;
   }
 
@@ -1313,7 +1385,7 @@ struct KeyboardWidget {
     if (prompt) { d.drawTextCentered(W / 2, y, prompt); y += lh + 2; }
     char shown[KB_MAX_LEN + 2];
     int sl = 0;
-    if (isPin() && pin_kb_mask_enabled) { for (int i = 0; i < len && sl < KB_MAX_LEN; i++) shown[sl++] = '*'; shown[sl] = 0; }
+    if (pin_kb_mask_enabled) { for (int i = 0; i < len && sl < KB_MAX_LEN; i++) shown[sl++] = '*'; shown[sl] = 0; }
     else { memcpy(shown, buf, len + 1); sl = len; }
     const char* from = shown;
     while (*from && (int)d.getTextWidth(from) > W - 6) {   // drop whole letters from the front
@@ -1395,7 +1467,9 @@ struct KeyboardWidget {
       item(i, cx);
     }
     d.setColor(UIColor::primary_txt);
-    d.drawTextCentered(W / 2, H - lh, strip_group >= 0 ? TR("Hold:type 2s:back") : TR("Hold:pick 2s:cancel"));
+    d.drawTextCentered(W / 2, H - lh,
+      four_button ? (strip_group >= 0 ? TR("OK:type Back:back") : TR("OK:pick Back:cancel"))
+                  : (strip_group >= 0 ? TR("Hold:type 2s:back") : TR("Hold:pick 2s:cancel")));
     return strip_dir ? 15 : 1000;
   }
 
@@ -1459,7 +1533,7 @@ struct KeyboardWidget {
       // than being silently eaten -- it's the one key an external-keyboard
       // typist would reach for here, and cursor mode is only ever entered from
       // a physical button, so without this it looks like a dead key.
-      if (c == KEY_ENTER || c == KEY_CANCEL || c == KEY_KB_ENTER) { cursor_mode = false; return NONE; }
+      if (c == KEY_ENTER || c == KEY_CANCEL || c == KEY_KB_ENTER || c == KEY_KB_PIN_ENTER) { cursor_mode = false; return NONE; }
       return NONE;
     }
 
@@ -1493,6 +1567,10 @@ struct KeyboardWidget {
     // and falls through to the grid dispatch below instead, so there's still
     // no ambiguity to resolve at this layer -- pollCardKB() already decided.
     if (c == KEY_KB_ENTER) return DONE;
+    if (c == KEY_KB_PIN_ENTER) {
+      if (!isPin() || (pin_typed && len > 0) || (pin_allow_empty && len == 0 && !pin_navigated)) return DONE;
+      c = KEY_ENTER;
+    }
     if (c == 0x08) {
       deleteBeforeCursor();   // also ends any pending T9 cycle -- see the grid paths below
       return NONE;
@@ -1532,26 +1610,35 @@ struct KeyboardWidget {
       // onto one lands on 0, moving sideways steps over it.
       auto blank = [&]() { return row < rows && KB_PIN_DIGITS[row][col] == ' '; };
       if (c == KEY_UP)   {                      // Navigation
+        pin_typed = false;
+        pin_navigated = true;
         row = (row > 0) ? row - 1 : rows;
         if (blank()) col = 1;
         return NONE;
       }
       if (c == KEY_DOWN) {
+        pin_typed = false;
+        pin_navigated = true;
         row = (row < rows) ? row + 1 : 0;
         if (blank()) col = 1;
         return NONE;
       }
       if (c == KEY_LEFT) {
+        pin_typed = false;
+        pin_navigated = true;
         int max_col = (row == rows) ? KB_PIN_SPECIAL - 1 : cols - 1;
         do { col = (col > 0) ? col - 1 : max_col; } while (blank());
         return NONE;
       }
       if (c == KEY_RIGHT) {
+        pin_typed = false;
+        pin_navigated = true;
         int max_col = (row == rows) ? KB_PIN_SPECIAL - 1 : cols - 1;
         do { col = (col < max_col) ? col + 1 : 0; } while (blank());
         return NONE;
       }
       if (c == KEY_ENTER) {
+        pin_typed = false;
         if (row < rows) {
           char d = KB_PIN_DIGITS[row][col];
           if (d == ' ') return NONE;          // ignore blanks

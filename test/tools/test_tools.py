@@ -298,6 +298,119 @@ class Backup(ToolsTest):
                                                port=d.port, env={config.PASSWORD_ENV: PASSWORD}))
         self.ok("restore", str(f), "--only", "key", "--yes", "--password-env", port=d.port, env=env)
 
+    # Kid mode lock state stays out of backups (like lock.pin), while Kid channel
+    # is backed up and restored cleanly onto a fresh PIN-less device.
+    def test_kid_mode_backup_skips_lock_state(self):
+        a = self.device(filled=True)
+        self.ok("console", "set", "lock.pin", "4821", port=a.port)
+        self.ok("console", "set", "lock.kid.channel", "Public", port=a.port)
+        self.ok("console", "set", "lock.kid", "on", port=a.port)
+        self.assertIn("> Display & power/DISPLAY|Kid mode|on|on|off", self.ok("console", "opts", "lock.kid", port=a.port))
+        data, f, _ = self.backup(a)
+        self.assertNotIn("lock.kid", data["settings"])
+        self.assertEqual(data["settings"].get("lock.kid.channel"), "Public")
+        b = self.device()
+        out = self.ok("restore", str(f), port=b.port)
+        self.assertRegex(out, r"Done: \d+ put back\.")
+        self.assertIn("> Public", self.ok("console", "get", "lock.kid.channel", port=b.port))
+        self.assertIn("> off", self.ok("console", "get", "lock.kid", port=b.port))
+        # Reverse: restoring a normal Kid-OFF backup (lock.kid.channel: none) onto
+        # an active Kid-Mode device leaves lock.kid and lock.kid.channel untouched.
+        self.ok("console", "set", "lock.kid.channel", "none", port=b.port)
+        _, f_off, _ = self.backup(b)
+        out2 = self.ok("restore", str(f_off), port=a.port)
+        self.assertRegex(out2, r"Done: \d+ put back\.")
+        self.assertIn("> on", self.ok("console", "get", "lock.kid", port=a.port))
+        self.assertIn("> Public", self.ok("console", "get", "lock.kid.channel", port=a.port))
+        # Crafted backup with lock.kid=off, key-injection attempts (NUL, whitespace split,
+        # non-SettingsCli keys), and damaged channels must leave lock.kid on and refuse cleanly.
+        crafted = self.tmp / "crafted_kid.json"
+        crafted.write_text(json.dumps({
+            "format": "meshcore-solo-config",
+            "version": 2,
+            "settings": {
+                "lock.kid": "off",
+                "lock.kid.channel": "none",
+                "lock.pin\x00": "",
+                "lock.kid off\x00": "",
+                "lock.kid.channel Open": "Chat",
+                "pin": "999999",
+                "name": "Spoofed",
+            },
+            "channels": [
+                {"idx": 1, "name": "Empty", "secret": ""},
+                {"idx": 1, "name": "Zero", "secret": "00" * 16},
+                {"idx": 1, "name": "BadHex", "secret": "zz"},
+                {"idx": 300, "name": "BadIdx", "secret": "11" * 16},
+                {"idx": 1, "name": "A\x00B", "secret": "11" * 16},
+            ],
+        }), encoding="utf-8")
+        out3 = self.ok("restore", str(crafted), port=a.port)
+        self.assertIn("10 not (above)", out3)
+        self.assertIn("> on", self.ok("console", "get", "lock.kid", port=a.port))
+        self.assertIn("> Public", self.ok("console", "get", "lock.kid.channel", port=a.port))
+        self.assertNotIn("> Spoofed", self.ok("console", "get", "name", port=a.port))
+        with self.assertRaises(companion.DeviceError):
+            companion.cli_frame("set lock.pin\x00 ")
+        # Malformed scopes lists, non-final "...", empty list items, and JSON arrays applied to
+        # #text settings must all refuse without wiping existing lists or corrupting #text values.
+        self.ok("console", "set", "lock.kid", "off", port=a.port)
+        self.ok("console", "set", "scopes", "hills", port=a.port)
+        self.ok("console", "set", "bot.dm.trigger", "!orig", port=a.port)
+        self.ok("console", "set", "msg.1", "KeepMsg", port=a.port)
+        self.ok("console", "set", "melody.1", "120", "212223", port=a.port)
+        self.ok("console", "set", "ble.name", "KeepBle", port=a.port)
+        allowed_before = self.ok("console", "get", "bot.ch1.allowed", port=a.port).strip()
+        for bad_doc, extra in (
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": {"list": ["bad\x00scope"], "default": "*"}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": {"list": ["hills", "..."], "default": "*"}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": {"list": [" ... "]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": {"list": ["   "]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": {"list": ["\t"]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": {"list": ["none"]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": {"list": [" NONE "]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": {"list": "hills", "default": "*"}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.dm.trigger": ["!hi"], "bot.ch1.allowed": ["...", "ping"]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.ch1.allowed": [""]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.ch1.allowed": [" ... "]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.ch1.allowed": ["   "]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.ch1.allowed": ["\t"]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.ch1.allowed": ["none"]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.ch1.allowed": [" NONE "]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.dm.trigger": None, "bot.ch1.allowed": None, "units.imperial": True, "lock.kid.channel": None}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": {"bot.dm.trigger": False, "bot.ch1.allowed": {"a": 1}}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "settings": ["bad"]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "identity": [1], "device": "bad"}, ("--identity",)),
+            ({"format": "meshcore-solo-config", "version": 2, "radio": [1]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "radio": {"agc_reset": 1e20}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "radio": {"agc_reset": 14.5}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "channels": {"a": 1}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "contacts": {"a": 1}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "contacts": ["aa" * 200]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "scopes": [1]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "home": [1]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "messages": [None, True, 123]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "melodies": {"1": {"bpm": 120, "notes": 22}}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "waypoints": [{"lat": 50.0, "lon": 20.0, "name": None}]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "routes": [{"name": "R", "flags": True, "points": [[50000000, 20000000, 100], [50000100, 20000100, 100]]}]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "trails": [{"secs": "bad", "points": [[50000000, 20000000, 1, 100, 1]]}]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "wifi": [{"ssid": "S", "pass": None}]}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "battery": {"curve": ["bad"]}}, ()),
+            ({"format": "meshcore-solo-config", "version": 2, "rooms": [{"key": "03414243", "pass": None}]}, ()),
+        ):
+            crafted.write_text(json.dumps(bad_doc), encoding="utf-8")
+            out_bad = self.ok("restore", str(crafted), *extra, port=a.port)
+            self.assertIn("not (above)", out_bad, bad_doc)
+            self.assertIn("> hills", self.ok("console", "get", "scopes", port=a.port))
+            self.assertIn("> !orig", self.ok("console", "get", "bot.dm.trigger", port=a.port))
+            self.assertEqual(self.ok("console", "get", "bot.ch1.allowed", port=a.port).strip(), allowed_before)
+            self.assertIn("> KeepMsg", self.ok("console", "get", "msg.1", port=a.port))
+            self.assertIn("212223", self.ok("console", "get", "melody.1", port=a.port))
+            self.assertIn("> KeepBle", self.ok("console", "get", "ble.name", port=a.port))
+        self.assertIsNone(config.unseal({"kdf": {"salt": "AAAA", "iterations": 1e30}, "cipher": {"iv": "AAAA"}, "data": "AAAA"}, "pw"))
+        self.assertIsNone(config.unseal("bad", "pw"))
+        self.ok("console", "set", "scopes", "none", port=a.port)
+
     # The configurator's file (the same format; made by the site's tests,
     # SAVE_BACKUP in its tests/README.md) put back with tools/solo; one from
     # before 2.6 too, which knows less.
@@ -1296,6 +1409,812 @@ class HwTest(ToolsTest):
                 with self.subTest(names):
                     self.assertEqual(code, 0, out)
                     self.assertNotIn("SKIP", out)
+
+
+class KidModeStaticInvariants(unittest.TestCase):
+    """Sub-second structural invariants guarding Kid mode against future drift."""
+
+    def test_single_kid_mode_writer(self):
+        comp = ROOT / "examples/companion_radio"
+        allowed = {
+            "DataStore.cpp",
+            "MyMesh.cpp",
+            "ui-core/UiCore.h",
+        }
+        bad = []
+        for path in sorted(comp.rglob("*")):
+            if path.suffix not in (".h", ".cpp"):
+                continue
+            rel = path.relative_to(comp).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if (re.search(r"(?:\+\+|--)\s*kid_mode\b|\bkid_mode\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)", code)
+                        and rel not in allowed):
+                    bad.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(bad, [], "kid_mode must only be written via UiCore::setKidMode():\n" + "\n".join(bad))
+
+    def test_uicore_engine_inventory(self):
+        src = (ROOT / "examples/companion_radio/ui-core/UiCore.h").read_text(encoding="utf-8")
+        m_act = re.search(r"void onKidModeActivated\(\)\s*\{(.*?)\n  \}", src, re.S)
+        self.assertIsNotNone(m_act, "onKidModeActivated() not found")
+        teardown = m_act.group(1)
+        m_eng = re.search(r"// [^\n]*Engines[^\n]*\n(.*?)\n#if BATT_LEARN", src, re.S)
+        self.assertIsNotNone(m_eng, "UiCore Engines block not found")
+        # Read-only observers or parent-opted local passive recorders that never leak blocked msgs/TX/WiFi.
+        allow_passive = {"course", "sig_meter", "trail", "guide"}
+        missing = []
+        for line in m_eng.group(1).splitlines():
+            code = line.split("//", 1)[0].strip()
+            if not code or code.startswith("#"):
+                continue
+            m = re.match(r"^[A-Za-z_][A-Za-z0-9_:]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", code)
+            if not m:
+                continue
+            name = m.group(1)
+            if name in allow_passive:
+                continue
+            if not re.search(rf"\b{re.escape(name)}\.", teardown):
+                missing.append(name)
+        self.assertEqual(missing, [], f"UiCore engine(s) missing from onKidModeActivated() or allow_passive: {missing}")
+
+    def test_kid_secret_hash_is_31bit(self):
+        src = (ROOT / "examples/companion_radio/ui-core/KidMode.h").read_text(encoding="utf-8")
+        m = re.search(r"secretHash\([^)]*\)\s*\{(.*?)\n\}", src, re.S)
+        self.assertIsNotNone(m)
+        self.assertIn("0x7FFFFFFFu", m.group(1), "secretHash() must stay <= 0x7FFFFFFF for 32-bit atol() safety")
+
+    def test_lvgl_pin_buffers_fully_zeroed(self):
+        lvgl_dir = ROOT / "examples/companion_radio/ui-lvgl"
+        bad = []
+        for path in sorted(lvgl_dir.glob("*")):
+            if path.suffix not in (".h", ".cpp"):
+                continue
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if re.search(r"_pin_(?:entry|new)\s*\[\s*0\s*\]\s*=", code):
+                    bad.append(f"{path.name}:{lineno}: {line.strip()}")
+        self.assertEqual(bad, [], "LVGL PIN buffers must be fully zeroed via clearPinBuffers()/memset():\n" + "\n".join(bad))
+
+    def test_lvgl_widget_callbacks_snap_back_synchronously(self):
+        targets = {
+            "BotScreen.h": ("onBotSwitch", "onBotScope", "onBotSlot", "onBotGap"),
+            "ChannelScreen.h": ("onChanDropdown",),
+            "ClockScreen.h": ("onAlarmSwitch", "onAlarmRepeat", "onSnoozePick"),
+            "CoverageUpload.h": ("onCovSwitch", "onCovAuto", "onCovRadius"),
+            "SoundScreen.h": ("onSoundMode",),
+            "SettingsPages.h": ("onKeyboardAlphabet",),
+            "RadioScreen.h": ("onRadioDropdown", "onRadioSwitch"),
+            "RepeaterScreen.h": ("onRptDropdown", "onRptSwitch", "onRptNetwork", "onRptScopeSwitch"),
+        }
+        lvgl_dir = ROOT / "examples/companion_radio/ui-lvgl"
+        for fname, fns in targets.items():
+            src = (lvgl_dir / fname).read_text(encoding="utf-8")
+            for fn in fns:
+                m = re.search(rf"static void {fn}\(lv_event_t\* e\)\s*\{{(.*?)\n\}}", src, re.S)
+                self.assertIsNotNone(m, f"{fname}:{fn} not found")
+                self.assertIn("kidBlock()", m.group(1), f"{fname}:{fn} must snap back synchronously via kidBlock()")
+
+    def test_ui_privacy_accessor_inventory(self):
+        """Every frontend call to raw favourite/notif/DM-history/route/telemetry accessors must be audited for Kid mode."""
+        comp = ROOT / "examples/companion_radio"
+        pat = re.compile(
+            r"\b(?:contactctl::favourite|chanctl::favourite|contactctl::notif|chanctl::notif"
+            r"|contactctl::hasPath|contactctl::telemetry|contactctl::favName|favslots::kind"
+            r"|dmHistCount(?:ForContact)?|dmHistPosNewest|findFavourite(?:Channel)?Slot)\b"
+            r"|\.out_path_len\b"
+        )
+        # Audited files where raw privacy accessors are either gated on !kidModeActive()/kidChannelAllowed()
+        # or only reachable through kidBlock()-protected screens/popups.
+        allowed_files = {
+            "ui-new/HomeScreen.h",
+            "ui-new/LocatorScreen.h",
+            "ui-new/MessagesPick.h",
+            "ui-new/MessagesScreen.h",
+            "ui-new/NearbyScreen.h",
+            "ui-new/UITask.h",
+            "ui-lvgl/AdminScreen.h",
+            "ui-lvgl/ChannelScreen.h",
+            "ui-lvgl/ChatList.h",
+            "ui-lvgl/ConversationScreen.h",
+            "ui-lvgl/DeviceScreen.h",
+            "ui-lvgl/NavMap.h",
+            "ui-lvgl/NodesView.h",
+            "ui-lvgl/ThreadView.h",
+        }
+        unexpected = []
+        for sub in ("ui-new", "ui-lvgl"):
+            for path in sorted((comp / sub).rglob("*")):
+                if path.suffix not in (".h", ".cpp"):
+                    continue
+                rel = path.relative_to(comp).as_posix()
+                for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    code = line.split("//", 1)[0]
+                    if pat.search(code) and rel not in allowed_files:
+                        unexpected.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(
+            unexpected, [],
+            "New frontend privacy-accessor site(s) must be audited for Kid mode before adding to allowlist:\n"
+            + "\n".join(unexpected),
+        )
+        # UI route/path views must go through MyMesh::contactOutPathForUi() rather than raw out_path_len/hasPath().
+        for rel in ("ui-core/PathEditor.h", "ui-lvgl/NodesView.h", "ui-new/NearbyScreen.h"):
+            src = (comp / rel).read_text(encoding="utf-8")
+            self.assertIn("contactOutPathForUi", src, f"{rel} must route contact path display through contactOutPathForUi()")
+            self.assertNotIn("contactctl::hasPath(", src, f"{rel} must not bypass contactOutPathForUi() via contactctl::hasPath()")
+
+    def test_lvgl_background_resource_inventory(self):
+        """Every LVGL WiFi/DIR/timer producer must be accounted for, and kidEvict/newScreen must tear them down."""
+        lvgl_dir = ROOT / "examples/companion_radio/ui-lvgl"
+        pat = re.compile(r"\b(?:lvport::netBegin|f_opendir|opendir|lv_timer_create)\s*\(")
+        # Audited owners: either transient synchronous scans (closed in same call), passive UI feedback
+        # timers, or explicitly torn down by kidEvict()/newScreen().
+        allowed_files = {
+            "BackupScreen.h",
+            "CardFile.h",
+            "CoverageUpload.h",
+            "GalleryScreen.h",
+            "HistoryStore.h",
+            "LvglPort.h",
+            "NavMap.h",
+            "OtaScreen.h",
+            "QuickPanel.h",
+            "RouteMap.h",
+            "SdBench.h",
+            "SettingsPages.h",
+            "Splash.h",
+            "StorageScreen.h",
+            "TestCommands.h",
+            "UITask.cpp",
+            "Widgets.h",
+            "WifiScreen.h",
+            "map/LiveCache.h",
+            "map/TileDownloader.h",
+            "map/VectorPacks.h",
+        }
+        unexpected = []
+        for path in sorted(lvgl_dir.rglob("*")):
+            if path.suffix not in (".h", ".cpp"):
+                continue
+            rel = path.relative_to(lvgl_dir).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if pat.search(code) and rel not in allowed_files:
+                    unexpected.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(
+            unexpected, [],
+            "New LVGL network/DIR/timer producer(s) must be audited for Kid mode eviction:\n"
+            + "\n".join(unexpected),
+        )
+        # Verify required teardown calls remain wired into stopAllWifiUsers(), kidEvict(),
+        # onKidModeActivated(), wifiSetAllowed(), and newScreen().
+        settings_src = (lvgl_dir / "SettingsPages.h").read_text(encoding="utf-8")
+        m_stop = re.search(r"void UITask::stopAllWifiUsers\(\)\s*\{(.*?)\n\}", settings_src, re.S)
+        self.assertIsNotNone(m_stop, "stopAllWifiUsers() not found")
+        for token in (
+            "mapDownloadStop()",
+            "mapview::s_dl.liveEnd()",
+            "otaCancelPending()",
+            "coverageCancelPending()",
+            "wifiClockCancelPending()",
+            "cancelWifiScanAndTest()",
+        ):
+            self.assertIn(token, m_stop.group(1), f"stopAllWifiUsers() missing teardown: {token}")
+        m_evict = re.search(r"void UITask::kidEvict\(bool keep_settings\)\s*\{(.*?)\n\}", settings_src, re.S)
+        self.assertIsNotNone(m_evict, "kidEvict() not found")
+        evict_body = m_evict.group(1)
+        for token in (
+            "stopAllWifiUsers()",
+            "s_bright_tmr",
+            "navmap::s_avg.cancel()",
+            "radioCloseFreq()",
+            "kb::closePopup()",
+            "clearSessionSecrets()",
+        ):
+            self.assertIn(token, evict_body, f"kidEvict() missing teardown: {token}")
+        device_src = (lvgl_dir / "DeviceScreen.h").read_text(encoding="utf-8")
+        m_lock = re.search(r"void UITask::lockScreen\(\)\s*\{(.*?)\n\}", device_src, re.S)
+        self.assertIsNotNone(m_lock, "lockScreen() not found")
+        for token in ("usbDismissPrompt()", "pickerClose()", "kb::closePopup()", "clearSessionSecrets()"):
+            self.assertIn(token, m_lock.group(1), f"lockScreen() missing teardown: {token}")
+        m_css = re.search(r"void UITask::clearSessionSecrets\(\)\s*\{(.*?)\n\}", device_src, re.S)
+        self.assertIsNotNone(m_css, "clearSessionSecrets() not found")
+        for token in (
+            "clearPinBuffers()",
+            "cancelWifiScanAndTest()",
+            "mapview::s_dl.liveEnd()",
+            "_wifi_pass",
+            "adminview::s_pw",
+            "chanview::s_secret",
+            "lv_textarea_get_password_mode",
+            "backupClearSecrets()",
+        ):
+            self.assertIn(token, m_css.group(1), f"clearSessionSecrets() missing {token}")
+        self.assertIn("else if (_screen == SCR_THREAD && !_asleep) reopenThreadIfUnread();", device_src,
+                      "unlockScreen() must not mark unread SCR_THREAD messages read while asleep")
+        uitask_src = (lvgl_dir / "UITask.cpp").read_text(encoding="utf-8")
+        m_new = re.search(r"lv_obj_t\* UITask::newScreen\([^)]*\)\s*\{(.*?)\n\}", uitask_src, re.S)
+        self.assertIsNotNone(m_new, "newScreen() not found")
+        self.assertIn("storeview::stopWalk()", m_new.group(1), "newScreen() missing storeview::stopWalk()")
+        self.assertIn("galleryDetachView()", m_new.group(1), "newScreen() missing galleryDetachView()")
+        self.assertIn("radioDetach()", m_new.group(1), "newScreen() missing radioDetach()")
+        self.assertIn("adminDetach()", m_new.group(1), "newScreen() missing adminDetach()")
+        self.assertIn("chanDetach()", m_new.group(1), "newScreen() missing chanDetach()")
+        self.assertIn("backupDetach()", m_new.group(1), "newScreen() missing backupDetach()")
+        self.assertIn("cancelWifiScanAndTest()", m_new.group(1), "newScreen() missing cancelWifiScanAndTest()")
+        m_sleep = re.search(r"void UITask::sleep\(\)\s*\{(.*?)\n\}", uitask_src, re.S)
+        self.assertIsNotNone(m_sleep, "sleep() not found")
+        self.assertIn("clearSessionSecrets()", m_sleep.group(1), "sleep() missing clearSessionSecrets()")
+        m_poll = re.search(r"void UITask::pollScreen\(\)\s*\{(.*?)\n\}", uitask_src, re.S)
+        self.assertIsNotNone(m_poll, "pollScreen() not found")
+        self.assertIn("if (_screen == SCR_MAP && !locked()) mapLoop()", m_poll.group(1),
+                      "pollScreen() must not run mapLoop() while locked()")
+        self.assertIn("if (_screen == SCR_WIFI && !locked()) pollWifiScan()", m_poll.group(1),
+                      "pollScreen() must not run pollWifiScan() while locked()")
+        m_act = re.search(r"void UITask::onKidModeActivated\(\)\s*\{(.*?)\n\}", settings_src, re.S)
+        self.assertIsNotNone(m_act, "ui-lvgl onKidModeActivated() not found")
+        self.assertIn("stopAllWifiUsers()", m_act.group(1), "ui-lvgl onKidModeActivated() missing stopAllWifiUsers()")
+        wifi_src = (lvgl_dir / "WifiScreen.h").read_text(encoding="utf-8")
+        m_wall = re.search(r"void UITask::wifiSetAllowed\([^)]*\)\s*\{(.*?)\n\}", wifi_src, re.S)
+        self.assertIsNotNone(m_wall, "wifiSetAllowed() not found")
+        self.assertIn("stopAllWifiUsers()", m_wall.group(1), "wifiSetAllowed() must tear down active WiFi users")
+        m_wccp = re.search(r"void UITask::wifiClockCancelPending\(\)\s*\{(.*?)\n\}", wifi_src, re.S)
+        self.assertIsNotNone(m_wccp, "wifiClockCancelPending() not found")
+        self.assertIn("ntpTake()", m_wccp.group(1), "wifiClockCancelPending() must drain pending s_ntp_secs")
+        dl_src = (lvgl_dir / "map/TileDownloader.h").read_text(encoding="utf-8")
+        dl_netend = [f"TileDownloader.h:{i}: {ln.strip()}" for i, ln in enumerate(dl_src.splitlines(), 1)
+                     if "lvport::netEnd()" in ln.split("//", 1)[0] and "else lvport::netEnd()" not in ln]
+        self.assertEqual(dl_netend, [], "TileDownloader.h must route WiFi release via releaseNet():\n" + "\n".join(dl_netend))
+        uicore_src = (ROOT / "examples/companion_radio/ui-core/UiCore.h").read_text(encoding="utf-8")
+        self.assertGreaterEqual(uicore_src.count("coverageWorkerBusy()"), 2,
+                                "UiCore.h must gate both coverage.tick() and coverage.onPacket() on coverageWorkerBusy()")
+        cov_src = (lvgl_dir / "CoverageUpload.h").read_text(encoding="utf-8")
+        self.assertIn("!coverageWorkerBusy()", cov_src, "CoverageUpload.h must gate pending() on !coverageWorkerBusy()")
+        self.assertIn("s_home = _core->coverage.homeZone()", cov_src,
+                      "CoverageUpload.h must snapshot HomeZone on Core 1 before spawning covup::task")
+        self.assertIn("scrubForUpload(s_files[i], s_home, &s_cancel)", cov_src,
+                      "covup::task must pass Core-1 HomeZone snapshot to scrubForUpload")
+        map_src = (lvgl_dir / "MapScreen.h").read_text(encoding="utf-8")
+        self.assertIn("wifiClockJoining()", map_src, "MapScreen.h live-tile busy predicate must yield to boot SNTP join")
+        ota_src = (lvgl_dir / "OtaScreen.h").read_text(encoding="utf-8")
+        self.assertIn("coverageWorkerBusy()", ota_src, "OtaScreen.h wifiInUse() must include coverageWorkerBusy()")
+        self.assertNotIn('"tag_name", s_latest', ota_src, "ota::check() must parse tag_name into local buffer before writing s_latest")
+        m_preempt = re.search(r"void UITask::wifiPreemptPassive\(\)\s*\{(.*?)\n\}", ota_src, re.S)
+        self.assertIsNotNone(m_preempt, "OtaScreen.h:wifiPreemptPassive not found")
+        self.assertIn("_map_live_paused = true", m_preempt.group(1),
+                      "wifiPreemptPassive() must latch _map_live_paused so SCR_MAP live tiles resume when Tier-1 finishes")
+        m_mdt = re.search(r"void UITask::mapDownloadTick\(\)\s*\{(.*?)\n\}", map_src, re.S)
+        self.assertIsNotNone(m_mdt, "MapScreen.h:mapDownloadTick not found")
+        self.assertIn("_map_live_paused && !_asleep && !locked() && !wifiAnyUser()", m_mdt.group(1),
+                      "mapDownloadTick() must resume paused live tiles once SCR_MAP is awake, unlocked, and WiFi-idle")
+        self.assertIn("_map_live_paused && !locked() && !wifiAnyUser()", uitask_src,
+                      "wake() must guard _map_live_paused resume on !wifiAnyUser()")
+        self.assertIn("_map_live_paused && !_asleep && !wifiAnyUser()", device_src,
+                      "unlockScreen() must guard _map_live_paused resume on !wifiAnyUser()")
+        m_mlb = re.search(r"void UITask::mapLiveBegin\(\)\s*\{(.*?)\n\}", map_src, re.S)
+        self.assertIsNotNone(m_mlb, "MapScreen.h:mapLiveBegin not found")
+        self.assertIn("if (_asleep || locked() || wifiInUse())", m_mlb.group(1),
+                      "mapLiveBegin() must defer live tiles while Tier-1 wifiInUse() is active")
+        # Canonical WiFi arbiter: every Tier-1 starter must check wifiInUse() and preempt passive users.
+        for fname, fn in (
+            ("MapAreas.h", "areaStartDownload"),
+            ("MapScreen.h", "mapDownloadResume"),
+            ("OtaScreen.h", "otaAction"),
+            ("CoverageUpload.h", "coverageUpload"),
+            ("WifiScreen.h", "wifiScan"),
+            ("WifiScreen.h", "wifiSave"),
+        ):
+            fsrc = (lvgl_dir / fname).read_text(encoding="utf-8")
+            m_fn = re.search(rf"{fn}\([^)]*\)\s*\{{(.*?)\n\}}", fsrc, re.S)
+            self.assertIsNotNone(m_fn, f"{fname}:{fn} not found")
+            self.assertIn("wifiInUse()", m_fn.group(1), f"{fname}:{fn} must check wifiInUse() for WiFi mutual exclusion")
+            self.assertIn("wifiPreemptPassive()", m_fn.group(1), f"{fname}:{fn} must call wifiPreemptPassive()")
+        rm_src = (lvgl_dir / "RouteMap.h").read_text(encoding="utf-8")
+        self.assertIn("__atomic_load_n", rm_src, "RouteMap.h must use atomic loads for cross-core import state")
+        for fname in ("OtaScreen.h", "CoverageUpload.h"):
+            fsrc = (lvgl_dir / fname).read_text(encoding="utf-8")
+            self.assertNotIn("volatile bool s_cancel", fsrc, f"{fname} must use atomic loadCancel/storeCancel for s_cancel")
+            self.assertIn("loadCancel()", fsrc, f"{fname} missing atomic loadCancel()")
+        for fname in ("CoverageUpload.h", "OtaScreen.h", "WifiScreen.h"):
+            fsrc = (lvgl_dir / fname).read_text(encoding="utf-8")
+            adhoc = [f"{fname}:{i}: {ln.strip()}" for i, ln in enumerate(fsrc.splitlines(), 1)
+                     if "lvport::netEnd()" in ln.split("//", 1)[0] and "wifiInUse()" in ln.split("//", 1)[0]]
+            self.assertEqual(adhoc, [], f"{fname} must release WiFi via wifiReleaseIfIdle():\n" + "\n".join(adhoc))
+        port_src = (lvgl_dir / "LvglPort.h").read_text(encoding="utf-8")
+        self.assertIn("#include <esp_wifi.h>", port_src, "LvglPort.h must include <esp_wifi.h> for esp_wifi_scan_stop()")
+        m_ncs = re.search(r"static void netCancelScan\(\)\s*\{(.*?)\n\}", port_src, re.S)
+        self.assertIsNotNone(m_ncs, "LvglPort.h netCancelScan() not found")
+        ncs_body = m_ncs.group(1)
+        self.assertIn("memset(s_fb_pass, 0", ncs_body, "netCancelScan() must zero s_fb_pass")
+        self.assertIn("esp_wifi_scan_stop()", ncs_body, "netCancelScan() must call esp_wifi_scan_stop()")
+        self.assertIn("WiFi.scanDelete()", ncs_body, "netCancelScan() must call WiFi.scanDelete()")
+        self.assertLess(ncs_body.index("esp_wifi_scan_stop()"), ncs_body.index("WiFi.scanDelete()"),
+                        "netCancelScan() must stop the IDF scan before WiFi.scanDelete()")
+        m_fw = re.search(r"static void forgetWifi\(int i\)\s*\{(.*?)\n\}", port_src, re.S)
+        self.assertIsNotNone(m_fw, "LvglPort.h forgetWifi() not found")
+        self.assertIn("memset(&s_nets[n - 1], 0", m_fw.group(1), "forgetWifi() must zero vacated tail slot")
+        self.assertIn("wifiClearKept()", m_fw.group(1), "forgetWifi() must clear s_nets_kept")
+        m_lend = re.search(r"void liveEnd\(\)\s*\{(.*?)\n  \}", dl_src, re.S)
+        self.assertIsNotNone(m_lend, "TileDownloader.h liveEnd() not found")
+        self.assertIn("memset(_lv_pass, 0", m_lend.group(1), "liveEnd() must zero _lv_pass")
+        m_nps = re.search(r"static void netPrepareSta\(\)\s*\{(.*?)\n\}", port_src, re.S)
+        self.assertIsNotNone(m_nps, "LvglPort.h:netPrepareSta not found")
+        nps_body = m_nps.group(1)
+        self.assertIn("netCancelScan()", nps_body, "netPrepareSta() must call netCancelScan()")
+        self.assertIn("!fetchActive()", nps_body, "netPrepareSta() must guard WIFI_OFF on !fetchActive()")
+        self.assertIn("WiFi.disconnect(false, false, 100)", nps_body, "netPrepareSta() else branch must wait for disconnect")
+        self.assertIn("WiFi.STA._setStatus(WL_DISCONNECTED)", nps_body, "netPrepareSta() must clear stale Arduino STA status")
+        m_ntick = re.search(r"static void netTick\(\)\s*\{(.*?)\n\}", port_src, re.S)
+        self.assertIsNotNone(m_ntick, "LvglPort.h:netTick not found")
+        self.assertIn("fetchActive()", m_ntick.group(1), "netTick() must wait while fetchActive() is true")
+        m_ftask = re.search(r"static void fetchTask\(void\*\)\s*\{(.*?)\n\}", port_src, re.S)
+        self.assertIsNotNone(m_ftask, "LvglPort.h:fetchTask not found")
+        self.assertGreaterEqual(m_ftask.group(1).count("s_fclose || s_net_ending"), 4,
+                                "fetchTask() must check s_fclose || s_net_ending before, during claim, after netHold, and after HTTP")
+        for fn in ("netBegin", "netJoin", "scanStart"):
+            m_fn = re.search(rf"static void {fn}\([^)]*\)\s*\{{(.*?)\n\}}", port_src, re.S)
+            self.assertIsNotNone(m_fn, f"LvglPort.h:{fn} not found")
+            self.assertIn("netPrepareSta()", m_fn.group(1), f"LvglPort.h:{fn} must call netPrepareSta()")
+        m_nend = re.search(r"static void netEnd\(\)\s*\{(.*?)\n\}", port_src, re.S)
+        self.assertIsNotNone(m_nend, "LvglPort.h:netEnd not found")
+        self.assertIn("netCancelScan()", m_nend.group(1), "LvglPort.h:netEnd must call netCancelScan()")
+        self.assertIn("fetchActive()", m_nend.group(1), "LvglPort.h:netEnd must disconnect when fetchActive()")
+        widgets_src = (lvgl_dir / "Widgets.h").read_text(encoding="utf-8")
+        m_ftake = re.search(r"static void take\(lv_obj_t\* overlay\)\s*\{(.*?)\n  \}", widgets_src, re.S)
+        self.assertIsNotNone(m_ftake, "Widgets.h freeze::take() not found")
+        self.assertIn("if (s_retry) { lv_timer_delete(s_retry); s_retry = nullptr; }", m_ftake.group(1),
+                      "freeze::take() must delete prior s_retry before creating a new timer")
+        m_wtp = re.search(r"static void wifiTestPoll\(UITask\* ui\)\s*\{(.*?)\n\}", wifi_src, re.S)
+        self.assertIsNotNone(m_wtp, "WifiScreen.h wifiTestPoll() not found")
+        wtp_code = "\n".join(ln.split("//", 1)[0] for ln in m_wtp.group(1).splitlines())
+        self.assertLess(wtp_code.rindex("netNotFound()"), wtp_code.index("wifiReleaseIfIdle()"),
+                        "wifiTestPoll() must latch netNotFound() before wifiReleaseIfIdle()")
+        self.assertIn("memset(s_wifi_test_pass, 0", wtp_code, "wifiTestPoll() must zero s_wifi_test_pass")
+        store_src = (lvgl_dir / "StorageScreen.h").read_text(encoding="utf-8")
+        m_upoll = re.search(r"void UITask::usbPoll\(\)\s*\{(.*?)\n\}", store_src, re.S)
+        self.assertIsNotNone(m_upoll, "StorageScreen.h usbPoll() not found")
+        upoll_code = "\n".join(ln.split("//", 1)[0] for ln in m_upoll.group(1).splitlines())
+        self.assertLess(upoll_code.index("lvport::usbHost()"), upoll_code.index("locked() || kidModeActive()"),
+                        "usbPoll() must track unplug before gating on locked() || kidModeActive()")
+        admin_src = (lvgl_dir / "AdminScreen.h").read_text(encoding="utf-8")
+        m_atp = re.search(r"void UITask::adminTextPopup\([^)]*\)\s*\{(.*?)\n\}", admin_src, re.S)
+        self.assertIsNotNone(m_atp, "AdminScreen.h adminTextPopup() not found")
+        self.assertIn('!strcmp(f->set_prefix, "password")) t.password = true', m_atp.group(1),
+                      "adminTextPopup() must set t.password = true for Admin password field")
+        # All companion_radio callers must use stopConnectionForce() (never raw BaseChatMesh::stopConnection(),
+        # which breaks on lower-slot tombstones and leaves higher live connections active).
+        raw_stop = []
+        for path in sorted((ROOT / "examples/companion_radio").rglob("*")):
+            if path.suffix not in (".h", ".cpp"):
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            in_force = False
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if rel == "examples/companion_radio/MyMesh.h" and "void stopConnectionForce(" in code:
+                    in_force = True
+                elif in_force and re.match(r"^\s{2}\}\s*$", code):
+                    in_force = False
+                if not in_force and re.search(r"\bstopConnection\s*\(", code):
+                    raw_stop.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(raw_stop, [], "Use stopConnectionForce() instead of raw stopConnection():\n" + "\n".join(raw_stop))
+
+    def test_remote_cli_sensitive_commands_guarded(self):
+        """Every BLE/WiFi/PIN/room-password CLI handler in MyMeshCli.h must gate remote LoRa callers."""
+        src = (ROOT / "examples/companion_radio/MyMeshCli.h").read_text(encoding="utf-8")
+        checks = (
+            'if (strncmp(command, "set pin ", 8)',
+            'if (strcmp(command, "get pin")',
+            'if (strncmp(command, "set wifi.ssid ", 14)',
+            'if (strncmp(command, "set wifi.pwd ", 13)',
+            'if (strcmp(command, "get wifi.pwd")',
+            'if (strcmp(command, "set wifi.clear")',
+            'if (strncmp(command, "set wifi.enabled ", 17)',
+            'if (strcmp(command, "get room.pw") == 0 || strncmp(command, "get room.pw.", 12)',
+            'if (strncmp(command, "set room.pw ", 12)',
+            'if (strcmp(command, "set ble.name") == 0',
+        )
+        for marker in checks:
+            idx = src.find(marker)
+            self.assertNotEqual(idx, -1, f"MyMeshCli.h missing expected handler {marker}")
+            brace = src.find("{", idx)
+            self.assertNotEqual(brace, -1, f"MyMeshCli.h handler {marker} missing opening brace")
+            depth, end = 0, brace
+            while end < len(src):
+                ch = src[end]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            block = src[brace:end]
+            self.assertTrue(
+                "cliIsRemote()" in block or "commandTrusted()" in block,
+                f"MyMeshCli.h handler {marker} lacks cliIsRemote()/commandTrusted() guard",
+            )
+
+    def test_backup_restore_safe_parsing(self):
+        """Backup restore must avoid unguarded float-to-int num() casts and raw .str() NUL truncation."""
+        comp = ROOT / "examples/companion_radio"
+        bad_casts = []
+        for rel in ("MyMeshBackup.h", "ui-core/BackupFile.h"):
+            src = (comp / rel).read_text(encoding="utf-8")
+            for lineno, line in enumerate(src.splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if re.search(r"\(\s*(?:u?int(?:8|16|32|64)_t|int|long|unsigned)\s*\)\s*[^;\n]*\.num\(", code):
+                    bad_casts.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(bad_casts, [], "Use u32()/i32()/exactInt() instead of casting .num():\n" + "\n".join(bad_casts))
+        bk_src = (comp / "MyMeshBackup.h").read_text(encoding="utf-8")
+        m_res = re.search(r"void MyMesh::backupRestore\([^)]*\)\s*\{(.*)\n#endif", bk_src, re.S)
+        self.assertIsNotNone(m_res, "MyMesh::backupRestore() not found")
+        raw_strs = [f"MyMeshBackup.h: {ln.strip()}" for ln in m_res.group(1).splitlines()
+                    if re.search(r"\.str\(", ln.split("//", 1)[0])]
+        self.assertEqual(raw_strs, [], "MyMesh::backupRestore() must use .strClean() instead of raw .str():\n" + "\n".join(raw_strs))
+        # SettingsCli remote-CLI guard for XF_BLUETOOTH / XF_WIFI, fail-closed config.py key allowlist,
+        # and no dead #ifdef BLE_PIN_CODE in test_firmware_kid_mode.cpp.
+        scli_src = (comp / "ui-core/SettingsCli.h").read_text(encoding="utf-8")
+        self.assertIn("if (id == XF_BLUETOOTH || id == XF_WIFI)", scli_src)
+        # Ban board-feature #ifdefs that silently compile out regression tests in native suites.
+        board_ifdef_pat = re.compile(
+            r"^\s*#\s*(?:ifdef|if\s+defined)\s*\(?\s*(?:BLE_PIN_CODE|WIFI_INTERFACE|ENABLE_WIFI_INTERFACE|GXEPD_4C|UI_ONE_BUTTON|UI_FOUR_BUTTONS)\b"
+        )
+        dead_guards = []
+        for tpath in (
+            ROOT / "test/test_firmware_kid_mode/test_firmware_kid_mode.cpp",
+            ROOT / "test/test_lvgl_kid_mode/test_lvgl_kid_mode.cpp",
+        ):
+            for lineno, line in enumerate(tpath.read_text(encoding="utf-8").splitlines(), 1):
+                if board_ifdef_pat.search(line):
+                    dead_guards.append(f"{tpath.name}:{lineno}: {line.strip()}")
+        self.assertEqual(dead_guards, [], "Kid Mode test suites must not compile out assertions behind board-feature #ifdefs:\n" + "\n".join(dead_guards))
+        # config.apply_steps must fail closed on settings when list_keys(cli) returns empty.
+        sent = []
+        class EmptyKeysCli:
+            def run(self, cmd):
+                return "Unknown command" if cmd.startswith("keys") else "Error"
+            def get(self, cmd):
+                raise companion.DeviceError("Unknown command", code="unknown")
+            def put(self, cmd):
+                sent.append(cmd)
+        tally = {"ok": 0, "bad": 0}
+        steps = config.apply_steps(
+            None, EmptyKeysCli(),
+            {"settings": {"pin": "654321", "name": "Pwned", "wifi.pwd": "x", "display.off": "30 s"}},
+            {"settings"}, tally, types.SimpleNamespace(), "board",
+        )
+        for _, fn in steps:
+            fn()
+        self.assertEqual(sent, [], f"config.apply_steps failed open when keys() returned empty: {sent}")
+        self.assertEqual(tally["bad"], 4)
+        # scopes.channels: null must be refused (C++/Python fail-closed parity).
+        class ScopesCli:
+            def run(self, cmd):
+                return "OK" if cmd.startswith("set ") else "> "
+            def get(self, cmd):
+                return ""
+            def put(self, cmd):
+                pass
+        stally = {"ok": 0, "bad": 0}
+        ssteps = config.apply_steps(
+            None, ScopesCli(),
+            {"scopes": {"list": ["hills"], "channels": None}},
+            {"scopes"}, stally, types.SimpleNamespace(), "board",
+        )
+        for _, fn in ssteps:
+            fn()
+        self.assertEqual(stally["bad"], 1, f"config.apply_steps silently skipped scopes.channels=None: {stally}")
+        # channels[].name with CR/LF and trails with invalid secs + empty points must be refused.
+        ctally = {"ok": 0, "bad": 0}
+        csteps = config.apply_steps(
+            None, ScopesCli(),
+            {
+                "channels": [
+                    {"idx": 1, "name": "Fam\nFake", "secret": "11" * 16},
+                    {"idx": 2, "name": "Fam\rFake", "secret": "22" * 16},
+                ],
+                "trails": [{"secs": "bad", "points": []}],
+            },
+            {"channels", "trails"}, ctally, types.SimpleNamespace(), "board",
+        )
+        for _, fn in csteps:
+            fn()
+        self.assertEqual(ctally["bad"], 3, f"config.apply_steps missed CR/LF channel or bad-secs empty trail: {ctally}")
+        self.assertEqual(ctally["ok"], 0)
+        # Every ui-new renderAlertOverlay() call must schedule post-expiry redraw via scheduleAlertRefresh(),
+        # and clearing a drawn e-ink banner must route through onAlertCleared() with noteInput() & turnOff() guards.
+        uinew_src = (ROOT / "examples/companion_radio/ui-new/UITask.cpp").read_text(encoding="utf-8")
+        uinew_h = (ROOT / "examples/companion_radio/ui-new/UITask.h").read_text(encoding="utf-8")
+        alert_calls = [m.start() for m in re.finditer(r"renderAlertOverlay\(\);", uinew_src)]
+        self.assertEqual(len(alert_calls), 3)
+        for pos in alert_calls:
+            window = uinew_src[pos:pos + 320]
+            self.assertIn("scheduleAlertRefresh()", window,
+                          f"ui-new/UITask.cpp renderAlertOverlay() missing scheduleAlertRefresh() nearby:\n{window}")
+            self.assertIn("onAlertCleared()", window,
+                          f"ui-new/UITask.cpp renderAlertOverlay() missing onAlertCleared() nearby:\n{window}")
+        self.assertIn("!(_alert_drawn && home)", uinew_src)
+        self.assertIn("!(_alert_drawn && curr)", uinew_src)
+        m_oac = re.search(r"void onAlertCleared\(\)\s*\{(.*?)\n  \}", uinew_h, re.S)
+        self.assertIsNotNone(m_oac, "ui-new/UITask.h onAlertCleared() not found")
+        self.assertIn("_display->noteInput()", m_oac.group(1))
+        # Every LVGL saved-WiFi mutation entrypoint must drop/resync live-tile credentials and pending scan fallbacks.
+        wifi_src = (ROOT / "examples/companion_radio/ui-lvgl/WifiScreen.h").read_text(encoding="utf-8")
+        sp_src = (ROOT / "examples/companion_radio/ui-lvgl/SettingsPages.h").read_text(encoding="utf-8")
+        self.assertIn("cancelWifiScanAndTest();\n  lvport::forgetWifi(idx);\n  if (lvport::wifiSavedCount() == 0 || lvport::netUsingSsid(forgot)) stopAllWifiUsers();\n  syncLiveWifi();", wifi_src)
+        self.assertIn("lvport::saveWifi(ssid_buf, pass_buf);\n  mapview::s_dl.liveEnd();", wifi_src)
+        self.assertIn("cancelWifiScanAndTest();\n  lvport::forgetWifi(i);\n  if (lvport::wifiSavedCount() == 0 || lvport::netUsingSsid(forgot)) stopAllWifiUsers();\n  syncLiveWifi();", sp_src)
+        self.assertIn("void UITask::addSavedWifi(const char* ssid, const char* pass) {\n  cancelWifiScanAndTest();\n  lvport::saveWifi(ssid, pass);\n  syncLiveWifi();", sp_src)
+        self.assertIn("if (_asleep && locked() && _locked_by_sleep && !sleep_needs_lock)", sp_src,
+                      "SettingsPages.h cliCommand() must symmetrically clear sleep-engaged lock when policy turns off while asleep")
+        self.assertIn("else if (_asleep && !locked() && sleep_needs_lock)", sp_src,
+                      "SettingsPages.h cliCommand() must arm lockScreen() when sleeping device begins requiring lock/PIN")
+        m_stop_all = re.search(r"void UITask::stopAllWifiUsers\(\)\s*\{(.*?)\n\}", sp_src, re.S)
+        self.assertIsNotNone(m_stop_all, "SettingsPages.h stopAllWifiUsers() not found")
+        self.assertIn("lvport::netEnd();", m_stop_all.group(1), "stopAllWifiUsers() must call lvport::netEnd()")
+        port_src = (ROOT / "examples/companion_radio/ui-lvgl/LvglPort.h").read_text(encoding="utf-8")
+        self.assertIn("if (!s_nets_kept_valid) return;", port_src,
+                      "LvglPort.h wifiPutBack() must guard on s_nets_kept_valid")
+        for fn in ("saveWifi", "wifiPutBack", "forgetWifi"):
+            m_fn = re.search(rf"static void {fn}\([^)]*\)\s*\{{(.*?)\n\}}", port_src, re.S)
+            self.assertIsNotNone(m_fn, f"LvglPort.h:{fn} not found")
+            self.assertIn("netOnSavedChanged();", m_fn.group(1),
+                          f"LvglPort.h:{fn} must call netOnSavedChanged()")
+        m_nosc = re.search(r"static void netOnSavedChanged\(\)\s*\{(.*?)\n\}", port_src, re.S)
+        self.assertIsNotNone(m_nosc, "LvglPort.h:netOnSavedChanged not found")
+        self.assertIn("snprintf(s_fb_ssid, sizeof(s_fb_ssid), \"%s\", s_nets[0].ssid);", m_nosc.group(1))
+        self.assertIn("if (isSection(_selected)) return false;",
+                      (ROOT / "examples/companion_radio/ui-new/SettingsScreen.h").read_text(encoding="utf-8"))
+        m_ns = re.search(r"static int netState\(\)\s*\{(.*?)\n\}", port_src, re.S)
+        self.assertIsNotNone(m_ns, "LvglPort.h:netState not found")
+        self.assertIn("if (s_net_failed) return NET_FAILED;", m_ns.group(1))
+        self.assertIn("s_fb_ssid[0] && wifiFind(s_fb_ssid) >= 0", m_ns.group(1))
+        self.assertIn("static int  netState() { return s_net_on ? NET_UP : NET_OFF; }", port_src,
+                      "LvglPort.h SIM_PLATFORM netState() must reflect s_net_on")
+        self.assertIn("static void netSsid(char* out, size_t n) { snprintf(out, n, \"%s\", s_net_on ? s_net_ssid : \"\"); }", port_src,
+                      "LvglPort.h SIM_PLATFORM netSsid() must report s_net_ssid rather than wifiSaved(0)")
+        map_src_full = (ROOT / "examples/companion_radio/ui-lvgl/MapScreen.h").read_text(encoding="utf-8")
+        m_mlb = re.search(r"void UITask::mapLiveBegin\(\)\s*\{(.*?)\n\}", map_src_full, re.S)
+        self.assertIsNotNone(m_mlb, "MapScreen.h:mapLiveBegin not found")
+        self.assertIn("_asleep || locked()", m_mlb.group(1), "mapLiveBegin() must not arm live tiles while asleep or locked")
+        m_slw = re.search(r"void UITask::syncLiveWifi\(\)\s*\{(.*?)\n\}", map_src_full, re.S)
+        self.assertIsNotNone(m_slw, "MapScreen.h:syncLiveWifi not found")
+        self.assertIn("stopAllWifiUsers();", m_slw.group(1))
+        mpick_src = (ROOT / "examples/companion_radio/ui-new/MessagesPick.h").read_text(encoding="utf-8")
+        m_rms = re.search(r"inline int MessagesScreen::renderModeSelect\([^)]*\)\s*\{(.*?)\n\}", mpick_src, re.S)
+        self.assertIsNotNone(m_rms, "MessagesPick.h:renderModeSelect not found")
+        self.assertIn("drawTextEllipsized(", m_rms.group(1),
+                      "MessagesPick.h:renderModeSelect must ellipsize labels so right-aligned 'off' never overlaps")
+        self.assertIn("translateUTF8ToBlocks(off_buf", m_rms.group(1))
+        self.assertIn("display.print(off_buf);", m_rms.group(1))
+        self.assertNotIn("drawTextRightAlign(", m_rms.group(1))
+        self.assertNotIn("display.print(opts[i])", m_rms.group(1))
+        m_rcp = re.search(r"inline int MessagesScreen::renderChannelPick\([^)]*\)\s*\{(.*?)\n\}", mpick_src, re.S)
+        self.assertIsNotNone(m_rcp, "MessagesPick.h:renderChannelPick not found")
+        self.assertIn("translateUTF8ToBlocks(off_buf", m_rcp.group(1))
+        self.assertIn("display.print(off_buf);", m_rcp.group(1))
+        self.assertNotIn("drawTextRightAlign(", m_rcp.group(1))
+        # Simpson brightness keys must be a silent no-op during _unlock_kb,
+        # and 1-button / 4-button valueRow() edit entry must call kidBlock() + clear _ob_edit on activation.
+        ui_new_cpp = (ROOT / "examples/companion_radio/ui-new/UITask.cpp").read_text(encoding="utf-8")
+        m_sb = re.search(r"case SIMPSON_KEY_BRIGHTNESS_UP:\s*case SIMPSON_KEY_BRIGHTNESS_DOWN:(.*?)case SIMPSON_KEY_SYMBOLS:", ui_new_cpp, re.S)
+        self.assertIsNotNone(m_sb, "SIMPSON_KEY_BRIGHTNESS handler not found")
+        self.assertIn("if (_unlock_kb) break;", m_sb.group(1),
+                      "Simpson brightness keys must ignore input during _unlock_kb before kidModeActive()")
+        self.assertLess(m_sb.group(1).index("_unlock_kb"), m_sb.group(1).index("kidModeActive()"))
+        m_act_new = re.search(r"void UITask::onKidModeActivated\(\)\s*\{(.*?)\n\}", ui_new_cpp, re.S)
+        self.assertIsNotNone(m_act_new, "ui-new onKidModeActivated() not found")
+        self.assertIn("_ob_edit = false;", m_act_new.group(1), "ui-new onKidModeActivated() must clear _ob_edit")
+        self.assertIn("if (!kidBlock()) { _ob_edit = true; _next_refresh = 0; }", ui_new_cpp,
+                      "OneButton::LONG on valueRow() must gate _ob_edit on kidBlock()")
+        self.assertIn("checkDisplayOn(0);\n        if (kidBlock()) return;\n        _ob_edit = true;", ui_new_cpp,
+                      "UI_FOUR_BUTTONS OK on valueRow() must gate _ob_edit on kidBlock()")
+        # Every BLE PIN display site across both frontends must redact/hide when Kid mode is active.
+        self.assertIn("!_task->kidModeActive() && the_mesh.getBLEPin()",
+                      (ROOT / "examples/companion_radio/ui-new/HomeScreen.h").read_text(encoding="utf-8"))
+        self.assertIn('if (_task->kidModeActive()) textfit::copy(buf, sizeof(buf), "******");',
+                      (ROOT / "examples/companion_radio/ui-new/SettingsScreen.h").read_text(encoding="utf-8"))
+        self.assertIn("!s_ui->kidModeActive() && the_mesh.getBLEPin()",
+                      (ROOT / "examples/companion_radio/ui-lvgl/QuickScreen.h").read_text(encoding="utf-8"))
+        # Gallery Screenshots tab must be redacted in Kid mode, cache wiped on activation, and rebuilt on CLI Kid-off;
+        # CLI Kid-off must also refresh open Places popup (ui-lvgl) and open Messages/Nearby lists (ui-new).
+        gal_src = (ROOT / "examples/companion_radio/ui-lvgl/GalleryScreen.h").read_text(encoding="utf-8")
+        self.assertIn('if (kidModeActive()) {\n    clearCache();\n    noteLabel(list, TR("Disabled"), THEME_FONT_BODY);\n    return;\n  }', gal_src)
+        self.assertIn("if (kidModeActive() || !s_thumbs", gal_src)
+        self.assertIn("if (kidModeActive() || i < 0 || i >= s_n) return;", gal_src)
+        self.assertIn("galleryClearCache();", sp_src)
+        self.assertIn("if (_screen == SCR_GALLERY) { showGallery(); return true; }", sp_src)
+        self.assertIn("if (_screen == SCR_ROUTE) {", sp_src)
+        self.assertIn("if (_core->route.open(key)) buildRoute();", sp_src)
+        self.assertIn("else if (navmap::s_targets_list) {", sp_src)
+        self.assertIn("refreshAfterKidOff()", ui_new_cpp)
+        nb_src = (ROOT / "examples/companion_radio/ui-new/NearbyScreen.h").read_text(encoding="utf-8")
+        m_nb = re.search(r"void refreshAfterKidOff\(\)\s*\{(.*?)\n  \}", nb_src, re.S)
+        self.assertIsNotNone(m_nb, "NearbyScreen.h:refreshAfterKidOff not found")
+        self.assertIn("positioned(0, 1)", m_nb.group(1),
+                      "NearbyScreen::refreshAfterKidOff() must re-anchor _map selection via positioned(0, 1)")
+        self.assertIn("_route.open(_task, _route_key)", m_nb.group(1),
+                      "NearbyScreen::refreshAfterKidOff() must reload active _route")
+        # Polish translation catalog must remain at 100% coverage (zero active untranslated entries).
+        pl_po = (ROOT / "examples/companion_radio/i18n/po/pl.po").read_text(encoding="utf-8")
+        untranslated = [
+            b for b in pl_po.split("\n\n")
+            if 'msgstr ""' in b and 'msgid ""' not in b and not b.lstrip().startswith("#~")
+        ]
+        self.assertEqual(untranslated, [], f"Untranslated entries found in pl.po: {len(untranslated)}")
+
+    def test_config_apply_steps_hostile_value_matrix(self):
+        """Hostile JSON scalars/containers (309+ digit ints, lone UTF-16 surrogates, Unicode digits) must never crash or slip past config.apply_steps/unseal."""
+        class SafeHostileCli:
+            def __init__(self):
+                self.sent = []
+            def run(self, cmd):
+                companion.cli_frame(cmd)
+                if cmd.startswith("keys"):
+                    return "display.off units.imperial"
+                if cmd.startswith("opts "):
+                    return "> on|off"
+                if not cmd.startswith("get "):
+                    self.sent.append(cmd)
+                return "Error"
+            def get(self, cmd):
+                if cmd == "wpts":
+                    return "0/32"
+                return ""
+            def put(self, cmd):
+                companion.cli_frame(cmd)
+                self.sent.append(cmd)
+        class SafeHostileDev:
+            def __init__(self):
+                self.asked = 0
+            def ask(self, frame, expect):
+                self.asked += 1
+                raise companion.DeviceError("refused", code=1)
+
+        hostile = [
+            10 ** 308, 10 ** 309, -(10 ** 309), 10 ** 400, 10 ** 4000,
+            10 ** 4300 - 1, 10 ** 4300,
+            float("inf"), float("-inf"), float("nan"),
+            None, True, False, "", "a\nb", "a\rb", "a\x00b", "\ud800", "\udfff", [], {},
+        ]
+        all_parts = {
+            "key", "identity", "radio", "channels", "contacts", "scopes", "settings",
+            "home", "messages", "melodies", "waypoints", "routes", "trails", "wifi",
+            "battery", "rooms",
+        }
+        for val in hostile:
+            doc = {
+                "key": val,
+                "identity": {"name": val, "pin": val, "tz": val, "ble": val, "lat": val, "lon": val, "adc": val},
+                "radio": {"freq": val, "bw": val, "sf": val, "cr": val, "tx": val, "agc_reset": val, "txdelay": val, "direct_txdelay": val},
+                "channels": [{"idx": val, "name": val, "secret": val}],
+                "contacts": [val],
+                "scopes": {"list": [val], "default": val, "channels": {"0": val}},
+                "settings": {"units.imperial": val, "display.off": val},
+                "home": {"pages": [val]},
+                "messages": [val],
+                "melodies": {"1": {"bpm": val, "notes": val}},
+                "waypoints": [{"lat": val, "lon": val, "name": val}],
+                "routes": [{"name": val, "flags": val, "points": [[val, val, val], [val, val, val]]}],
+                "trails": [{"secs": val, "points": [[val, val, val, val, val]]}, {"secs": val, "points": []}],
+                "wifi": [{"ssid": val, "pass": val}],
+                "battery": {"curve": val},
+                "rooms": [{"key": val, "pass": val}],
+            }
+            tally = {"ok": 0, "bad": 0}
+            steps = config.apply_steps(
+                SafeHostileDev(), SafeHostileCli(), doc, all_parts, tally, types.SimpleNamespace(), "board"
+            )
+            for lbl, fn in steps:
+                lbl.encode("utf-8")
+                fn()
+            val_lbl = type(val).__name__ if isinstance(val, int) and abs(val) >= 10 ** 308 else repr(val)
+            if val != "":
+                self.assertEqual(tally["ok"], 0, f"Hostile value {val_lbl} unexpectedly succeeded: {tally}")
+            self.assertGreater(tally["bad"], 0, f"Hostile value {val_lbl} produced zero refusals: {tally}")
+            # Wrong-type top-level containers too.
+            top_doc = {p: val for p in all_parts}
+            tally2 = {"ok": 0, "bad": 0}
+            steps2 = config.apply_steps(
+                SafeHostileDev(), SafeHostileCli(), top_doc, all_parts, tally2, types.SimpleNamespace(), "board"
+            )
+            for _, fn in steps2:
+                fn()
+            self.assertEqual(tally2["ok"], 0, f"Hostile container {val_lbl} unexpectedly succeeded: {tally2}")
+            # unseal() on hostile envelopes must return None (never raise OverflowError/TypeError).
+            self.assertIsNone(config.unseal(
+                {"format": "meshcore-solo-config", "sealed": True, "kdf": val, "cipher": val, "data": val}, "pw"
+            ))
+            self.assertIsNone(config.unseal(
+                {"format": "meshcore-solo-config", "sealed": True,
+                 "kdf": {"iterations": val, "salt": val}, "cipher": {"iv": val}, "data": val}, "pw"
+            ))
+
+        # Targeted parity checks: lone surrogates, Unicode non-ASCII digits in scopes.channels,
+        # and out-of-int32 routes[].flags / melodies.bpm / radio ints must be refused locally without touching dev/cli.
+        cli_p = SafeHostileCli()
+        dev_p = SafeHostileDev()
+        ptally = {"ok": 0, "bad": 0}
+        pdoc = {
+            "channels": [
+                {"idx": 1, "name": "\ud800", "secret": "11" * 16},
+                {"idx": 2, "name": "WsHex", "secret": "11 " * 16},
+            ],
+            "contacts": ["aa " * 35],
+            "key": "ab\n" * 64,
+            "scopes": {"list": ["bad\ud800"], "channels": {"\u00b2": "hills", "\u0661": "hills", "0": "a\ud800b"}},
+            "routes": [{"name": "R", "flags": 10 ** 4000, "points": [[50000000, 20000000, 100], [50000100, 20000100, 100]]}],
+            "melodies": {"1": {"bpm": 10 ** 4000, "notes": "22"}},
+            "radio": {"tx": 10 ** 4000, "agc_reset": 10 ** 4000, "freq": 868.5, "bw": 125, "sf": 10 ** 4000, "cr": 5},
+            "waypoints": [{"lat": 50.0, "lon": 20.0, "name": "wp\ud800"}],
+        }
+        for _, fn in config.apply_steps(dev_p, cli_p, pdoc, set(pdoc.keys()), ptally, types.SimpleNamespace(), "board"):
+            fn()
+        self.assertEqual(dev_p.asked, 0, "Hostile parity payload reached dev.ask()")
+        self.assertEqual(cli_p.sent, [], f"Hostile parity payload reached cli.put(): {cli_p.sent}")
+        self.assertEqual(ptally["ok"], 0)
+        self.assertGreaterEqual(ptally["bad"], 12, f"Expected all hostile parity entries refused: {ptally}")
+        # Unicode digit in legacy marker (#text:\u0661) must NOT be silently skipped as legacy marker.
+        mcli = SafeHostileCli()
+        mtally = {"ok": 0, "bad": 0}
+        for _, fn in config.apply_steps(dev_p, mcli, {"settings": {"display.off": "#text:\u0661"}}, {"settings"}, mtally, types.SimpleNamespace(), "board"):
+            fn()
+        self.assertEqual(mcli.sent, ["set display.off #text:\u0661"])
+        # cmd_import --dry-run must safely print lone UTF-16 surrogates in backup metadata without UnicodeEncodeError.
+        import io
+        buf = io.BytesIO()
+        strict_out = io.TextIOWrapper(buf, encoding="utf-8", errors="strict")
+        old_stdout = sys.stdout
+        try:
+            sys.stdout = strict_out
+            config.cmd_import(
+                types.SimpleNamespace(file="bad\ud800.json", only=None, identity=False, key=False, dry_run=True, yes=False, port=None),
+                d={"format": "meshcore-solo-config", "version": 2,
+                   "identity": {"name": "N\ud800"}, "device": {"board": "B\udfff"},
+                   "saved": 10 ** 4300, "settings": {"display.off": "30 s"}},
+            )
+            strict_out.flush()
+        finally:
+            sys.stdout = old_stdout
+        self.assertIn("Putting back: settings", buf.getvalue().decode("utf-8"))
+        with self.assertRaises(companion.DeviceError):
+            companion.cli_frame("set name bad\ud800")
+
+    def test_lvgl_screen_enum_kid_audit_inventory(self):
+        """Every SCR_* enumerator in ui-lvgl/UITask.h must be classified for Kid-mode reachability & CLI-exit refresh."""
+        hdr = (ROOT / "examples/companion_radio/ui-lvgl/UITask.h").read_text(encoding="utf-8")
+        m_enum = re.search(r"enum\s+Screen\s*:\s*uint8_t\s*\{([^}]+)\}", hdr)
+        self.assertIsNotNone(m_enum, "enum Screen not found in ui-lvgl/UITask.h")
+        screens = {tok.strip() for tok in m_enum.group(1).split(",") if tok.strip()}
+        self.assertGreaterEqual(len(screens), 30)
+
+        kid_off_rebuilt = {
+            "SCR_HOME", "SCR_CHATS", "SCR_SETTINGS", "SCR_NEARBY", "SCR_NODE",
+            "SCR_MAP", "SCR_SETTINGS_NAV", "SCR_BOT", "SCR_ROUTE", "SCR_GALLERY", "SCR_SOS",
+        }
+        kid_blocked_unreachable = {
+            "SCR_CONTACTS", "SCR_CHANNEL_EDIT", "SCR_ADMIN", "SCR_ADMIN_PICK", "SCR_ROUTE_PICK",
+        }
+        kid_non_redacted_stateless = {
+            "SCR_THREAD", "SCR_WIFI", "SCR_CLOCK", "SCR_RADIO", "SCR_DIAG", "SCR_COMPASS",
+            "SCR_SCOPES", "SCR_REPEATER", "SCR_MELODY", "SCR_QUICK", "SCR_OTA", "SCR_STORAGE",
+            "SCR_GPS", "SCR_BATT", "SCR_BACKUP",
+        }
+        self.assertEqual(kid_off_rebuilt & kid_blocked_unreachable, set())
+        self.assertEqual(kid_off_rebuilt & kid_non_redacted_stateless, set())
+        self.assertEqual(kid_blocked_unreachable & kid_non_redacted_stateless, set())
+        self.assertEqual(
+            screens,
+            kid_off_rebuilt | kid_blocked_unreachable | kid_non_redacted_stateless,
+            "Unclassified SCR_* screen added to ui-lvgl/UITask.h; audit its Kid-mode privacy & CLI-exit refresh",
+        )
+        sp_src = (ROOT / "examples/companion_radio/ui-lvgl/SettingsPages.h").read_text(encoding="utf-8")
+        m_kid_off = re.search(r"if \(kid_before && !kidModeActive\(\)\)\s*\{(.*?)\n  \}", sp_src, re.S)
+        self.assertIsNotNone(m_kid_off, "SettingsPages.h kid_before && !kidModeActive() block not found")
+        for scr in sorted(kid_off_rebuilt):
+            self.assertIn(f"_screen == {scr}", m_kid_off.group(1),
+                          f"{scr} missing from SettingsPages.h CLI Kid-off refresh block")
 
 
 if __name__ == "__main__":

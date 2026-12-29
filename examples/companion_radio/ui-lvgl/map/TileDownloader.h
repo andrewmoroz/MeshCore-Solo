@@ -95,6 +95,8 @@ public:
   ~TileDownloader() { free(_fl); }
   TileDownloader(const TileDownloader&) = delete;
   TileDownloader& operator=(const TileDownloader&) = delete;
+  void setNetRelease(void (*fn)()) { _net_release = fn; }
+  void setWifiBusy(bool (*fn)()) { _wifi_busy = fn; }
   // Another base layer: its folder, its server. Not while a job runs (the caller checks).
   void setLayer(uint8_t layer) {
     if (active()) return;
@@ -138,23 +140,27 @@ public:
   // `from`: a refresh cut short goes on past its first `from` tiles.
   bool start(const TileArea& a, const char* ssid, const char* pass, bool force = false, int trails = -1, uint32_t from = 0) {
     if (active()) return false;
-    _from = force ? from : 0;
-    _first_fail = UINT32_MAX;
+    loadSource();
+    TileArea area = a;
+    if (area.zmax > _src_zmax) area.zmax = _src_zmax;   // the server has nothing finer
+    if (area.zmin > area.zmax) { fail(TR("The server has no finer zoom: zoom out")); return false; }
+    const bool use_trails = trails < 0 ? s_trails_on : trails > 0;
+    uint32_t total = countTiles(area);
+    if (use_trails && area.zmin <= TRAILS_MAX_Z) {
+      TileArea t = area;
+      if (t.zmax > TRAILS_MAX_Z) t.zmax = TRAILS_MAX_Z;
+      total += countTiles(t);
+    }
+    if (total == 0 || total > (use_trails ? 2 : 1) * MAX_TILES) { fail(TR("Area too large: use the PC tool")); return false; }
     if (_lv_fetching) { lvport::fetchAbandon(); _lv_fetching = false; }   // the job takes the fetcher
     _lv_state = LV_IDLE;
-    loadSource();
-    _area = a;
-    if (_area.zmax > _src_zmax) _area.zmax = _src_zmax;   // the server has nothing finer
-    if (_area.zmin > _area.zmax) { fail(TR("The server has no finer zoom: zoom out")); return false; }
-    _trails = trails < 0 ? s_trails_on : trails > 0;
+    _area = area;
+    _trails = use_trails;
+    _total = total;
+    _from = force ? from : 0;
+    _first_fail = UINT32_MAX;
     _force = force;
     _layer = 0;
-    _total = countTiles(_area);
-    if (_trails && _area.zmin <= TRAILS_MAX_Z) {
-      TileArea t = _area;
-      if (t.zmax > TRAILS_MAX_Z) t.zmax = TRAILS_MAX_Z;
-      _total += countTiles(t);
-    }
     _done = _skipped = _failed = _consec_fail = 0;
     _tries = 0;
     _gap_ms = GAP_MS;
@@ -165,7 +171,6 @@ public:
     _last_ok_ms = millis();
     _placeholder_hash = 0; _placeholder_hits = 0;
     _msg[0] = '\0';
-    if (_total == 0 || _total > (_trails ? 2 : 1) * MAX_TILES) { fail(TR("Area too large: use the PC tool")); return false; }
     writeAttribution();
     writeJob(_area);
     _z = _area.zmin;
@@ -174,7 +179,7 @@ public:
     _fetching = false;
     _state = CONNECTING;
     _connect_started = millis();
-    lvport::netBegin(ssid, pass);
+    if (lvport::netState() != lvport::NET_UP) lvport::netBegin(ssid, pass);
     return true;
   }
 
@@ -200,15 +205,24 @@ public:
     _live = true;
   }
   void liveEnd() {
+    memset(_lv_ssid, 0, sizeof(_lv_ssid));
+    memset(_lv_pass, 0, sizeof(_lv_pass));
     if (!_live) return;
+    const bool held_net = _lv_state == LV_CONNECTING || _lv_state == LV_UP;
     _live = false;
+    _lv_state = LV_IDLE;
     if (_lv_fetching) { lvport::fetchAbandon(); _lv_fetching = false; }
     _lv_n = 0;
-    if (_lv_state != LV_IDLE && !active()) lvport::netEnd();
-    _lv_state = LV_IDLE;
+    if (held_net && !active()) releaseNet();
   }
   bool liveOn() const { return _live; }
-  bool liveNet() const { return _live && _lv_state != LV_IDLE; }   // live tiles hold the WiFi
+#if defined(SIM_PLATFORM)
+  bool livePassZero() const {
+    for (char c : _lv_pass) if (c) return false;
+    return true;
+  }
+#endif
+  bool liveNet() const { return _live && (_lv_state == LV_CONNECTING || _lv_state == LV_UP); }   // live tiles hold the WiFi
   bool liveConnecting() const { return _live && _lv_state == LV_CONNECTING; }
   int  liveQueued() const { return _live ? _lv_n + (_lv_fetching ? 1 : 0) : 0; }
   // A tile the map is missing (duplicates, recent failures and a full queue ignored).
@@ -409,6 +423,13 @@ private:
   bool      _lv_fetching = false;
   uint8_t   _lv_consec_fail = 0;
   uint32_t  _lv_since = 0;   // connect start / back-off end / last activity while up
+  void    (*_net_release)() = nullptr;
+  bool    (*_wifi_busy)() = nullptr;
+
+  void releaseNet() {
+    if (_net_release) _net_release();
+    else lvport::netEnd();
+  }
 
   void liveFailed(const LiveTile& t) {
     LiveTile& f = _lv_failed[_lv_failed_next++ % LV_FAILED];
@@ -418,17 +439,24 @@ private:
       _lv_consec_fail = 0;
       _lv_state = LV_BACKOFF;
       _lv_since = millis() + 30000;
-      lvport::netEnd();
+      releaseNet();
     }
   }
 
   void liveLoop() {
+    if (!lvport::wifiAllowed()) { liveEnd(); return; }
     switch (_lv_state) {
       case LV_IDLE:
       case LV_BACKOFF:
         if (!_lv_n) return;
+        if (_wifi_busy && _wifi_busy()) return;
         if (_lv_state == LV_BACKOFF && (int32_t)(millis() - _lv_since) < 0) return;
         if (!_lv_ssid[0]) return;
+        if (lvport::netState() == lvport::NET_UP) {
+          _lv_state = LV_UP;
+          _lv_since = millis();
+          return;
+        }
         lvport::netBegin(_lv_ssid, _lv_pass);
         _lv_state = LV_CONNECTING;
         _lv_since = millis();
@@ -437,17 +465,17 @@ private:
         int ns = lvport::netState();
         if (ns == lvport::NET_UP) { _lv_state = LV_UP; _lv_since = millis(); return; }
         if (ns == lvport::NET_FAILED || millis() - _lv_since > 20000) {
-          lvport::netEnd();
           _lv_state = LV_BACKOFF;
           _lv_since = millis() + 60000;
           _lv_n = 0;   // the map asks again for what it still misses
+          releaseNet();
         }
         return;
       }
       case LV_UP:
         break;
     }
-    if (lvport::netState() != lvport::NET_UP && !_lv_fetching) { _lv_state = LV_IDLE; return; }   // dropped: reconnect
+    if (lvport::netState() != lvport::NET_UP && !_lv_fetching) { _lv_state = LV_IDLE; releaseNet(); return; }   // dropped: release & reconnect
     if (_lv_fetching) {
       int r = lvport::fetchPoll();
       if (r == 0) {
@@ -482,8 +510,9 @@ private:
       return;
     }
     // Nothing missing for a minute: the WiFi goes (the next miss reconnects).
-    if (!_lv_n && millis() - _lv_since > LV_IDLE_MS) { lvport::netEnd(); _lv_state = LV_IDLE; return; }
+    if (!_lv_n && millis() - _lv_since > LV_IDLE_MS) { _lv_state = LV_IDLE; releaseNet(); return; }
     if (!_lv_n || millis() - _last_start < 120) return;   // be gentle with the server
+    if (_wifi_busy && _wifi_busy()) return;
     _lv_cur = _lv_q[0];
     for (int i = 1; i < _lv_n; i++) _lv_q[i - 1] = _lv_q[i];
     _lv_n--;
@@ -498,7 +527,7 @@ private:
   void finish(State s, const char* m) {
     snprintf(_msg, sizeof(_msg), "%s", m);
     _state = s;
-    lvport::netEnd();
+    releaseNet();
     if (s == DONE) discardJob();   // anything else stays resumable
     else if (_force) writeJob(_area);
   }

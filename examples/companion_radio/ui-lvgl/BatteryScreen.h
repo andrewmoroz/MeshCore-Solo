@@ -154,6 +154,10 @@ static void onDraw(lv_event_t* e) {
 
 static void onTouch(lv_event_t* e) {
   lv_event_code_t code = lv_event_get_code(e);
+  if (s_ui->kidModeActive()) {
+    if (code == LV_EVENT_PRESSED) s_ui->kidBlock();
+    return;
+  }
   lv_obj_t* obj = lv_event_get_current_target_obj(e);
   lv_indev_t* in = lv_indev_active();
   lv_point_t p = { 0, 0 };
@@ -210,6 +214,7 @@ static void onTouch(lv_event_t* e) {
 
 static void onReset(lv_event_t* e) {
   (void)e;
+  if (s_ui->kidBlock()) return;
   NodePrefs* np = s_ui->prefsMut();
   if (!np || !battery::validCurve(np->batt_curve_mv)) return;
   memset(np->batt_curve_mv, 0, sizeof(np->batt_curve_mv));

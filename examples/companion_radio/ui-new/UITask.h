@@ -38,6 +38,7 @@
 #include "../NodePrefs.h"
 #include "../Trail.h"
 #include "../ui-core/ScreenLock.h"
+#include "../ui-core/KidMode.h"
 
 // Optional M5Stack CardKB (I2C keyboard, addr 0x5F). CARDKB_I2C names which
 // TwoWire it lives on -- set at file scope (not inside the class body, and
@@ -128,6 +129,7 @@ class UITask : public UITaskBase, public UiCoreHost {
   // Settings > Message alert Compact: the alert is an envelope and a count
   // in the top-right corner instead of the banner (renderMsgBadge()).
   bool _alert_badge = false;
+  bool _alert_drawn = false;      // last rendered e-ink frame included a static alert banner
   int  _alert_count = 0;          // messages in this run of the envelope
   bool _badge_in_bar = false;     // this frame's Home status bar drew it
   static const int BADGE_BLINK_MS = 350, BADGE_BLINK_FOR = 2100, BADGE_MS = 3000;
@@ -379,9 +381,18 @@ public:
   void busyPump();
   // Lock now, from the Home Power panel (unlocking stays the gesture / PIN prompt).
   void lockScreen() { if (!_locked) toggleLock(); }
+  bool isLocked() const { return _locked; }
   // A new screen PIN (see ui-core/ScreenLock.h); "" clears it. The caller saves the prefs.
   void setNodeLockPassword(const char* plain);
   bool passwordLockEnabled() const;
+  bool screenUnlockNeedsPin() const { return kidmode::screenUnlockNeedsPin(_node_prefs); }
+  screenlock::Attempts& pinTries() { return _pin_tries; }
+  bool kidModeActive() const;
+  bool kidBlock();
+  bool kidChannelAllowed(int ch_idx) const;
+  bool kidDmAllowed() const;
+  uint8_t kidAllowedChannel() const;
+  void showKidLocked();
 
   UITask(mesh::MainBoard* board, MultiSerialInterface* serial) : UITaskBase(board, serial), _display(NULL), _sensors(NULL), _node_prefs(NULL) {
     next_batt_chck = _next_refresh = 0;
@@ -506,7 +517,7 @@ public:
   // Wake the display for an alarm/timer ring (force an immediate refresh).
   void wakeForAlarm();
   // Clear any active alert overlay early (alarm dismiss).
-  void clearAlert() { _alert_expiry = 0; }
+  void clearAlert() { if (_alert_expiry) { _alert_expiry = 0; _next_refresh = 0; } }
   // How long loop() may sleep before its next pass (main.cpp, LoopNap.h).
   uint32_t napMillis();
   // Wrap-safe (millis() rolls over after ~49.7 days). _next_refresh 0 = draw
@@ -525,6 +536,36 @@ public:
   void alertFrameCap() {
     const int f = alertFrameMs();
     if (f && (int32_t)(_next_refresh - (millis() + f)) > 0) _next_refresh = millis() + f;
+  }
+  // After drawing renderAlertOverlay() and setting _next_refresh to the screen's
+  // cadence, hold static e-ink banners steady until _alert_expiry (preventing
+  // underlying marquees/timers from resetting GXEPD_4C SETTLE_MS) and ensure a
+  // redraw fires at _alert_expiry so expired alerts never stick on locked panels.
+  void scheduleAlertRefresh() {
+    if (!_alert_expiry) { _next_refresh = 0; return; }
+    if (_display->isEink() && !_alert_badge) {
+      _next_refresh = _alert_expiry;
+    } else {
+      alertFrameCap();
+      if ((int32_t)(_next_refresh - _alert_expiry) > 0) _next_refresh = _alert_expiry;
+    }
+  }
+  // Called after a clean frame renders without a static alert banner while
+  // _alert_drawn was set: clears _alert_drawn and, on slow-commit e-ink
+  // (GXEPD_4C, frameLagMs() > 0), wakes refreshIfDue() via noteInput() and
+  // holds turnOff() until the clean frame finishes settling and committing.
+  void onAlertCleared() {
+    _alert_drawn = false;
+    if (!_display || _display->frameLagMs() == 0) return;
+    _display->noteInput();
+    const unsigned long now = millis();
+    if (!_next_refresh || (int32_t)(_next_refresh - (now + 1200)) < 0) _next_refresh = now + 1200;
+    const unsigned long min_keep = now + 1500;
+    if (_locked) {
+      if ((int32_t)(min_keep - _lock_wake_until) > 0) _lock_wake_until = min_keep;
+    } else if (autoOffMillis() > 0) {
+      if ((int32_t)(min_keep - _auto_off) > 0) _auto_off = min_keep;
+    }
   }
   bool alertShowing() const { return _alert_expiry && (int32_t)(_alert_expiry - millis()) > 0; }
   // Message alert Compact: how many messages the envelope counts (0 = none
@@ -574,6 +615,7 @@ public:
   void onViewedHistoryGrew(bool channel) override;
   void onRoomLoginResult(const uint8_t* pub_key, bool success, uint8_t permissions) override;
   void onAdminStateChanged() override;
+  void onKidModeActivated() override;
   int  getDMUnreadTotal() const;
   int  getMsgCount() const;
   int  getChannelUnreadCount() const;
@@ -607,8 +649,12 @@ public:
   // either a contact/room (pubkey prefix) or a channel (index), per
   // favourite_kinds[] — see NodePrefs.
   uint8_t favouriteSlotKind(int slot) const { return favslots::kind(_node_prefs, slot); }
-  int findFavouriteSlot(const uint8_t* pub_key) const { return favslots::findContact(_node_prefs, pub_key); }
-  int findFavouriteChannelSlot(uint8_t ch_idx) const { return favslots::findChannel(_node_prefs, ch_idx); }
+  int findFavouriteSlot(const uint8_t* pub_key) const {
+    return kidModeActive() ? -1 : favslots::findContact(_node_prefs, pub_key);
+  }
+  int findFavouriteChannelSlot(uint8_t ch_idx) const {
+    return !kidChannelAllowed(ch_idx) ? -1 : favslots::findChannel(_node_prefs, ch_idx);
+  }
   bool isFavouriteSlotEmpty(int slot) const { return favslots::isEmpty(_node_prefs, slot); }
   void setFavouriteSlot(int slot, const uint8_t* pub_key) { favslots::setContact(_node_prefs, slot, pub_key); }
   void clearFavouriteSlot(int slot) { favslots::clear(_node_prefs, slot); }
@@ -673,6 +719,7 @@ public:
   void applySoundPrefs() override;
   // A language pack came or went: Home, so no open menu keeps the old texts.
   void languagePackChanged() override { gotoHomeScreen(); _next_refresh = 0; }
+  void onChannelRemoved(uint8_t channel_idx) override;
   void onSosRunning(bool running) override;
   int battPercent() override;
   bool cliCommand(const char* command, char* reply, int n) override;
@@ -680,6 +727,14 @@ public:
 #ifdef SOLO_TEST_HOOKS
   bool testCli(const char* cmd, char* reply, int n);   // tools/hwtest.py's commands
   bool _test_btn = false;                               // its "btn down": the one button held
+#endif
+#if defined(SIM_PLATFORM)
+  void simBeginBlePinEntry();
+  bool simEditingBlePin() const;
+  DisplayDriver* simSwapDisplay(DisplayDriver* d) { DisplayDriver* prev = _display; _display = d; return prev; }
+  void simOneButtonGesture(OneButton::Gesture g) { oneButtonGesture(g); }
+  bool simObEdit() const { return _ob_edit; }
+  void simResetOneButton() { _ob_used = false; _ob_edit = false; _remote_keys = false; _kb.one_button = false; }
 #endif
   void setBuzzerVolumeLevel(uint8_t level);
   void applyTxPower();

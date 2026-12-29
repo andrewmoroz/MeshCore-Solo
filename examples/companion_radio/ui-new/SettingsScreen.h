@@ -97,11 +97,14 @@ class SettingsScreen : public UIScreen {
     Count,
     // Not walked from the enum: placed right after the schema's "Lock screen" row.
     LOCK_PIN,
+    KID_MODE,
+    KID_CHANNEL,
     // ...and right before its "Time zone" row.
     SET_CLOCK
   };
   // A schema setting's row: SCHEMA_ITEM + its index in settings::ALL.
   static const int SCHEMA_ITEM = 128;
+  static_assert((int)SET_CLOCK < SCHEMA_ITEM, "SettingItem collides with SCHEMA_ITEM");
 
   // Cursor + scroll, fold state and the flattened visible list are owned by the
   // shared AccordionList helper. We keep only the section→SettingItem mapping it
@@ -202,7 +205,11 @@ class SettingsScreen : public UIScreen {
           if (schemaIn(i, settings::ALL[k].section) && settings::shown(settings::ALL[k])) {
             if (settings::ALL[k].offset == offsetof(NodePrefsFields, tz_offset_min)) put(SET_CLOCK);
             put(SCHEMA_ITEM + k);
-            if (settings::ALL[k].offset == offsetof(NodePrefsFields, auto_lock)) put(LOCK_PIN);
+            if (settings::ALL[k].offset == offsetof(NodePrefsFields, auto_lock)) {
+              put(LOCK_PIN);
+              put(KID_MODE);
+              put(KID_CHANNEL);
+            }
           }
       } else if (cur >= 0) {
         put(i);
@@ -233,9 +240,18 @@ class SettingsScreen : public UIScreen {
     return false;
   }
   // The number pad for the lock PIN, with what it's asking for.
-  void beginPinEntry(const char* prompt) {
-    _kb->beginPin("", KeyboardWidget::PIN_MAX_LEN, false, prompt);
+  void beginPinEntry(const char* prompt, bool mask = false) {
+    _kb->beginPin("", KeyboardWidget::PIN_MAX_LEN, mask, prompt);
     _kb->clearPlaceholders();   // a PIN is literal, not a template message
+  }
+  void clearPinBuffers() {
+    _kb->clearPinBuffer();
+    memset(_lock_pass_first, 0, sizeof(_lock_pass_first));
+  }
+  void showPinWait(unsigned long secs) {
+    char msg[32];
+    textfit::fmt(msg, sizeof(msg), TR("Wait %lu s"), secs);
+    _task->showAlert(msg, 1500);
   }
 
   // Brightness and volume: a row of level boxes, stopping at both ends.
@@ -338,17 +354,52 @@ class SettingsScreen : public UIScreen {
     return -1;
   }
 
-  // The page item shown on home row `row`.
+  static const uint8_t* defaultPageOrder(int& len_out) {
+    static const uint8_t DEFAULT_ORDER[] = {
+      NodePrefs::HPB_CLOCK, NodePrefs::HPB_FAVOURITES,
+      NodePrefs::HPB_RECENT, NodePrefs::HPB_RADIO,
+      NodePrefs::HPB_BLUETOOTH, NodePrefs::HPB_ADVERT,
+#if ENV_INCLUDE_GPS == 1
+      NodePrefs::HPB_GPS,
+#endif
+#if UI_SENSORS_PAGE == 1
+      NodePrefs::HPB_SENSORS,
+#endif
+      NodePrefs::HPB_SETTINGS, NodePrefs::HPB_MAP, NodePrefs::HPB_TOOLS,
+      NodePrefs::HPB_QUICK_MSG, NodePrefs::HPB_SHUTDOWN,
+    };
+    len_out = (int)(sizeof(DEFAULT_ORDER) / sizeof(DEFAULT_ORDER[0]));
+    return DEFAULT_ORDER;
+  }
+
+  // The page item shown on home row `row` (pure read-only mirror of ensurePageOrderInit).
   int homePageAtRow(int row, const NodePrefs* p) const {
     int order[HOME_ROWS];
     int n = 0;
     if (p && p->page_order_set == NodePrefs::PAGE_ORDER_MAGIC) {
-      for (int i = 0; i < NodePrefs::PAGE_ORDER_LEN && n < HOME_ROWS; i++) {
+      uint16_t present = 0;
+      for (int i = 0; i < NodePrefs::PAGE_ORDER_LEN; i++) {
         uint8_t v = p->page_order[i];
         if (v < 1 || v > NodePrefs::HPB_COUNT) break;
-        int it = homeItemForBit(v - 1);
-        if (it >= 0) order[n++] = it;
+        present |= (uint16_t)(1u << (v - 1));
       }
+      if (present & (1u << NodePrefs::HPB_CLOCK)) {
+        for (int i = 0; i < NodePrefs::PAGE_ORDER_LEN && n < HOME_ROWS; i++) {
+          uint8_t v = p->page_order[i];
+          if (v < 1 || v > NodePrefs::HPB_COUNT) break;
+          int it = homeItemForBit(v - 1);
+          if (it >= 0) order[n++] = it;
+        }
+      }
+    }
+    int def_len = 0;
+    const uint8_t* def = defaultPageOrder(def_len);
+    for (int i = 0; i < def_len && n < HOME_ROWS; i++) {
+      int it = homeItemForBit(def[i]);
+      if (it < 0) continue;
+      bool have = false;
+      for (int k = 0; k < n; k++) if (order[k] == it) { have = true; break; }
+      if (!have) order[n++] = it;
     }
     for (int it = HOME_CLOCK; it <= HOME_MAP && n < HOME_ROWS; it++) {   // any page the order lacks
       bool have = false;
@@ -365,19 +416,8 @@ class SettingsScreen : public UIScreen {
   // RADIO slot for the old Radio, GPS and Sensors pages.
   void ensurePageOrderInit(NodePrefs* p) const {
     if (!p) return;
-    static const uint8_t DEFAULT_ORDER[] = {
-      NodePrefs::HPB_CLOCK, NodePrefs::HPB_FAVOURITES,
-      NodePrefs::HPB_RECENT, NodePrefs::HPB_RADIO,
-      NodePrefs::HPB_BLUETOOTH, NodePrefs::HPB_ADVERT,
-#if ENV_INCLUDE_GPS == 1
-      NodePrefs::HPB_GPS,
-#endif
-#if UI_SENSORS_PAGE == 1
-      NodePrefs::HPB_SENSORS,
-#endif
-      NodePrefs::HPB_SETTINGS, NodePrefs::HPB_MAP, NodePrefs::HPB_TOOLS,
-      NodePrefs::HPB_QUICK_MSG, NodePrefs::HPB_SHUTDOWN,
-    };
+    int def_len = 0;
+    const uint8_t* def = defaultPageOrder(def_len);
     uint16_t present = 0;
     int len = 0;
     if (p->page_order_set == NodePrefs::PAGE_ORDER_MAGIC) {
@@ -392,8 +432,10 @@ class SettingsScreen : public UIScreen {
       present = 0;
       len = 0;
     }
-    for (uint8_t bit : DEFAULT_ORDER)
+    for (int i = 0; i < def_len; i++) {
+      uint8_t bit = def[i];
       if (!(present & (1u << bit)) && len < NodePrefs::PAGE_ORDER_LEN) p->page_order[len++] = bit + 1;
+    }
     p->page_order_set = NodePrefs::PAGE_ORDER_MAGIC;
   }
 
@@ -451,7 +493,6 @@ class SettingsScreen : public UIScreen {
       val(TR("Buzzer"), "N/A");
 #endif
     } else if (isHomePage(item)) {
-      if (p) ensurePageOrderInit(p);
       const int page = homePageAtRow(item, p);
       char label[24];
       snprintf(label, sizeof(label), "%2d %s", item - HOME_CLOCK + 1, homePageLabel(page));
@@ -496,6 +537,15 @@ class SettingsScreen : public UIScreen {
       val(TR("Scope"), sl.name(sl.default_idx));
     } else if (item == LOCK_PIN) {
       sw(TR("Lock PIN"), _task->passwordLockEnabled());
+    } else if (item == KID_MODE) {
+      sw(TR("Kid mode"), _task->kidModeActive());
+    } else if (item == KID_CHANNEL) {
+      ChannelDetails ch;
+      if (chanctl::kidChannelMatches(p) && the_mesh.getChannel(p->kid_channel_idx, ch)) {
+        val(TR("Kid channel"), ch.name);
+      } else {
+        val(TR("Kid channel"), TR("None"));
+      }
     } else if (item == SET_CLOCK) {
       struct tm t;
       if (sel && _clock_ed.active) _clock_ed.render(display, 2, y);   // the whole row: 16 characters
@@ -526,7 +576,10 @@ class SettingsScreen : public UIScreen {
       } else val(TR("Position"), TR("None"));
 #ifdef BLE_PIN_CODE
     } else if (item == BLE_PIN) {
-      if (p && p->ble_pin) snprintf(buf, sizeof(buf), "%06lu", (unsigned long)p->ble_pin);
+      if (p && p->ble_pin) {
+        if (_task->kidModeActive()) textfit::copy(buf, sizeof(buf), "******");
+        else snprintf(buf, sizeof(buf), "%06lu", (unsigned long)p->ble_pin);
+      }
       val(TR("BT PIN"), p && p->ble_pin ? buf : TR("Random"));
 #endif
     } else if (item == KEYBOARD_TYPE) {
@@ -597,8 +650,29 @@ class SettingsScreen : public UIScreen {
   int            _edit_slot = -1;  // -1 = not editing, 0..9 = slot being edited
   bool           _edit_name = false;  // editing DEVICE_NAME via the keyboard
   bool           _edit_lock_pass = false; // setting the screen PIN via the keyboard
+  bool           _verify_kid_pin = false; // verifying the parent PIN to leave Kid mode
+  bool           _kid_enable_after_pin = false; // enabling Kid mode right after PIN setup
   char           _lock_pass_first[KeyboardWidget::PIN_MAX_LEN + 1] = "";   // the first entry, awaiting its repeat
+  char           _kid_pin_prompt[32] = "";   // prompt shown inside masked PIN pad on wrong attempts
   KeyboardWidget* _kb;
+
+  // Step kid_channel_idx cyclically across { NO_CHANNEL, valid channel slots... }.
+  void stepKidChannel(NodePrefs* p, int dir) {
+    if (!p) return;
+    const int cur = chanctl::kidChannelMatches(p) ? (int)p->kid_channel_idx : -1;
+    const int step = dir < 0 ? -1 : 1;
+    const int span = MAX_GROUP_CHANNELS + 1;
+    for (int k = 1; k <= span; k++) {
+      int cand = (cur + 1 + step * k) % span;
+      if (cand < 0) cand += span;
+      cand -= 1;   // -1 = NO_CHANNEL, 0..MAX_GROUP_CHANNELS-1 = slot
+      if (cand < 0 || chanctl::exists(cand)) {
+        chanctl::setKidChannel(p, cand < 0 ? NodePrefs::NO_CHANNEL : (uint8_t)cand);
+        _dirty = true;
+        return;
+      }
+    }
+  }
 
   // Scope list management (SCOPE_NAME row -> a full-screen add/rename/
   // delete/set-default list over the shared named-scope list, ScopeList.h).
@@ -686,10 +760,33 @@ public:
   }
 
 
+  void beginBlePinEntry() {
+    if (_task->kidBlock()) return;
+    _edit_ble_pin = true;
+    _kb->beginPin("", 6, false, TR("6 digits, or none"), true);
+    _kb->clearPlaceholders();
+  }
+  bool editingBlePin() const { return _edit_ble_pin; }
+
+  void cancelPinEntry() {
+    if (_edit_lock_pass || _verify_kid_pin || _edit_ble_pin) {
+      _edit_lock_pass = false;
+      _verify_kid_pin = false;
+      _edit_ble_pin = false;
+      _kid_enable_after_pin = false;
+      clearPinBuffers();
+      _kb->pin_mode = false;
+      _kb->pin_kb_mask_enabled = false;
+      _kb->pin_allow_empty = false;
+      _kb->beginFrame();
+    }
+  }
+
   void onShow() override {
     const bool keep = _keep_place;   // back from a screen opened here: same row
     _keep_place = false;
-    _task->savePrefsIfDirty(_dirty);   // a change made before a screen opened from here
+    if (_task->kidModeActive()) _dirty = false;
+    else _task->savePrefsIfDirty(_dirty);   // a change made before a screen opened from here
     _edit_name = false;
     _edit_slot = -1;
     _picker.saving = false; _picker.menu.active = false; _picker.cancel();
@@ -703,7 +800,9 @@ public:
     _reset_stage = 0;
     _edit_pos = _edit_ble_pin = false;
     _edit_lock_pass = false;
-    _lock_pass_first[0] = '\0';
+    _verify_kid_pin = false;
+    _kid_enable_after_pin = false;
+    clearPinBuffers();
     buildSections();   // rows that come and go (Language, with a pack put on or taken off)
     if (!keep) resetList();
     _editor.freq.active = false;
@@ -714,7 +813,7 @@ public:
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
 
-    if (_edit_slot >= 0 || _edit_name || _edit_lock_pass || _edit_pos || _edit_ble_pin || _scope_rename_idx != -2 || _picker.saving) {
+    if (_edit_slot >= 0 || _edit_name || _edit_lock_pass || _verify_kid_pin || _edit_pos || _edit_ble_pin || _scope_rename_idx != -2 || _picker.saving) {
       return _kb->render(display);
     }
 
@@ -759,7 +858,7 @@ public:
       const settings::Setting& st = settings::ALL[item - SCHEMA_ITEM];
       return isBar(st) || (st.option && st.count > 2);
     }
-    return item == TX_POWER || item == CUSTOM_SF || item == CUSTOM_BW || item == CUSTOM_CR;
+    return item == TX_POWER || item == CUSTOM_SF || item == CUSTOM_BW || item == CUSTOM_CR || item == KID_CHANNEL;
   }
   EditMode editMode() override { return _editor.active() || _clock_ed.active ? EDIT_DIGITS : EDIT_NONE; }
 
@@ -803,24 +902,66 @@ public:
         // Entered twice: a typo here would lock the owner out.
         if (strlen(_kb->buf) < 4) {
           _kb->prompt = TR("Min 4");
+          _kb->markVisible();
         } else if (!_lock_pass_first[0]) {
           strncpy(_lock_pass_first, _kb->buf, sizeof(_lock_pass_first) - 1);
           _lock_pass_first[sizeof(_lock_pass_first) - 1] = '\0';
           beginPinEntry(TR("Again"));
         } else if (strcmp(_lock_pass_first, _kb->buf) != 0) {
-          _lock_pass_first[0] = '\0';
+          clearPinBuffers();
           beginPinEntry(TR("No match"));
         } else {
           if (p) {
             _task->setNodeLockPassword(_kb->buf);
+            if (_kid_enable_after_pin && _task->core().kidChannelExists()) {
+              _task->core().setKidMode(true);
+              _dirty = false;
+              _task->showAlert(TR("Kid mode on"), 1500);
+            } else {
+              // Regular Screen PIN setup never silently activates a stale kid_mode flag (e.g. from backup restore).
+              _task->core().setKidMode(false);
+            }
             the_mesh.savePrefs();   // now, not on leaving: a PIN must survive a power-off right after
           }
           _edit_lock_pass = false;
-          _lock_pass_first[0] = '\0';
+          _kid_enable_after_pin = false;
+          clearPinBuffers();
         }
       } else if (res == KeyboardWidget::CANCELLED) {
         _edit_lock_pass = false;
-        _lock_pass_first[0] = '\0';
+        _kid_enable_after_pin = false;
+        clearPinBuffers();
+      }
+      return true;
+    }
+
+    // Keyboard PIN verification to disable Kid mode (masked; wrong-PIN count shown in prompt).
+    if (_verify_kid_pin) {
+      auto res = _kb->handleInput(c);
+      if (res == KeyboardWidget::DONE && _task->pinTries().blocked()) {
+        _verify_kid_pin = false;
+        clearPinBuffers();
+        showPinWait((unsigned long)_task->pinTries().secondsLeft());
+      } else if (res == KeyboardWidget::DONE) {
+        if (p && screenlock::check(*p, _kb->buf)) {
+          _task->pinTries().ok();
+          _task->core().setKidMode(false);
+          the_mesh.savePrefs();
+          _verify_kid_pin = false;
+          clearPinBuffers();
+          _task->showAlert(TR("Kid mode off"), 1500);
+        } else if (_task->pinTries().miss()) {
+          _verify_kid_pin = false;
+          clearPinBuffers();
+          showPinWait((unsigned long)(screenlock::PAUSE_MS / 1000));
+        } else {
+          textfit::fmt(_kid_pin_prompt, sizeof(_kid_pin_prompt), TR("Wrong PIN, %u left"), (unsigned)_task->pinTries().left());
+          clearPinBuffers();
+          beginPinEntry(_kid_pin_prompt, true);
+        }
+      } else if (res == KeyboardWidget::CANCELLED) {
+        _verify_kid_pin = false;
+        clearPinBuffers();
       }
       return true;
     }
@@ -835,6 +976,7 @@ public:
           _edit_pos = false;
         } else {
           _kb->prompt = TR("Lat, lon?");   // stays open to fix it
+          _kb->markVisible();
         }
       } else if (res == KeyboardWidget::CANCELLED) {
         _edit_pos = false;
@@ -849,12 +991,15 @@ public:
         uint32_t pin = (uint32_t)strtoul(_kb->buf, nullptr, 10);
         if ((_kb->buf[0] && strlen(_kb->buf) != 6) || !_task->core().setBlePin(pin)) {
           _kb->prompt = TR("6 digits");
+          _kb->markVisible();
         } else {
           _edit_ble_pin = false;
+          clearPinBuffers();
           _task->showAlert(TR("From next start"), 1200);
         }
       } else if (res == KeyboardWidget::CANCELLED) {
         _edit_ble_pin = false;
+        clearPinBuffers();
       }
       return true;
     }
@@ -1082,6 +1227,50 @@ public:
     bool left  = keyIsPrev(c);
     bool enter = (c == KEY_ENTER);
 
+    // Kid mode: every section and setting stays browsable (read-only).
+    // Only Battery curve inspection (read-only) and unlocking Kid mode via PIN work.
+    if (_task->kidModeActive()) {
+      if (isSection(_selected)) return false;
+      if (_selected == BATT_CURVE) {
+        if (!enter) return false;
+        _keep_place = true;
+        _task->gotoBatteryCurve();
+        return true;
+      }
+      if (_selected == KID_MODE && (left || right || enter)) {
+        if (_task->pinTries().blocked()) {
+          showPinWait((unsigned long)_task->pinTries().secondsLeft());
+        } else {
+          _verify_kid_pin = true;
+          beginPinEntry(TR("PIN"), true);
+        }
+        return true;
+      }
+      const bool enter_only = (_selected == RADIO_PRESET || _selected == CUSTOM_FREQ || _selected == SET_CLOCK ||
+                               _selected == LOCK_PIN || _selected == DEVICE_NAME || _selected == SCOPE_NAME ||
+                               _selected == REBOOT || _selected == FACTORY_RESET || _selected == OWN_POSITION ||
+                               _selected == PRUNE_NOW || isMsgSlot(_selected)
+#if defined(GDFU_PROXY) && defined(NRF52_PLATFORM)
+                               || _selected == GDFU_PROXY_MODE
+#endif
+#ifdef BLE_PIN_CODE
+                               || _selected == BLE_PIN
+#endif
+#ifdef HIST_FLASH
+                               || _selected == DELETE_HISTORY
+#endif
+                              );
+      const bool lr_only = (_selected == TX_POWER || _selected == CUSTOM_SF ||
+                            _selected == CUSTOM_BW || _selected == CUSTOM_CR ||
+                            (isHomePage(_selected) && p && !homePageToggleable(homePageAtRow(_selected, p))));
+      if ((enter_only && enter) || (lr_only && (left || right)) ||
+          (!enter_only && !lr_only && (left || right || enter))) {
+        _task->showKidLocked();
+        return true;
+      }
+      return false;
+    }
+
     if (_selected >= SCHEMA_ITEM) {
       if (!p || !(left || right || enter)) return false;
       const settings::Setting& st = settings::ALL[_selected - SCHEMA_ITEM];
@@ -1168,13 +1357,43 @@ public:
     // Lock PIN: Enter sets one, or clears the one set
     if (_selected == LOCK_PIN && p && enter) {
       if (_task->passwordLockEnabled()) {
+        _task->core().setKidMode(false);
         _task->setNodeLockPassword("");
         the_mesh.savePrefs();
       } else {
         _edit_lock_pass = true;
+        _kid_enable_after_pin = false;
         _lock_pass_first[0] = '\0';
         beginPinEntry(TR("New PIN"));
       }
+      return true;
+    }
+    if (_selected == KID_MODE && p && (left || right || enter)) {
+      switch (_task->core().kidCheckEnable()) {
+        case kidmode::ENABLE_OK:
+          _task->core().setKidMode(true);
+          _dirty = false;
+          the_mesh.savePrefs();
+          _task->showAlert(TR("Kid mode on"), 1500);
+          break;
+        case kidmode::ENABLE_NO_PIN:
+          if (!_task->core().kidChannelExists()) {
+            _task->showAlert(TR("Pick kid channel"), 1500);
+          } else {
+            _edit_lock_pass = true;
+            _kid_enable_after_pin = true;
+            _lock_pass_first[0] = '\0';
+            beginPinEntry(TR("New PIN"));
+          }
+          break;
+        case kidmode::ENABLE_NO_CHANNEL:
+          _task->showAlert(TR("Pick kid channel"), 1500);
+          break;
+      }
+      return true;
+    }
+    if (_selected == KID_CHANNEL && p && (left || right || enter)) {
+      stepKidChannel(p, left ? -1 : 1);
       return true;
     }
     if (_selected == DEVICE_NAME && p && enter) {
@@ -1228,9 +1447,7 @@ public:
     }
 #ifdef BLE_PIN_CODE
     if (_selected == BLE_PIN && enter) {
-      _edit_ble_pin = true;
-      _kb->beginPin("", 6, false, TR("6 digits, or none"));
-      _kb->clearPlaceholders();
+      beginBlePinEntry();
       return true;
     }
 #endif

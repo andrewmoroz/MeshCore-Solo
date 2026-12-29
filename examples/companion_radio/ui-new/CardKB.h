@@ -160,35 +160,26 @@ void UITask::handleCardKBByte(uint8_t raw) {
 #if UI_EXT_KEYBOARD
 
   // Compact mode (Settings > Keyboard's "Ext. KB" row) hides the letter grid
-  // entirely, and is meant to guarantee joystick-free operation: while it's
-  // the active surface (KeyboardWidget::inPlainGridState() -- showing, no
-  // popup open, not already mid cursor-move) arrows drive the text cursor
-  // directly instead of a grid selection nobody could see anyway, and plain
-  // Tab opens the placeholder picker directly instead of the row/col-dependent
-  // Hold-Enter dispatch (which would be meaningless here -- row/col are never
-  // deliberately navigated to in this mode). Cursor mode / the accent /
-  // placeholder popups all render their own visible feedback regardless of
-  // Compact, so none of this applies once inPlainGridState() is false --
-  // arrows/Tab fall through to their normal meaning there (e.g. arrows drive
-  // the placeholder/accent popup's own selection).
-  bool compact_grid = (KB_BUILTIN_KEYBOARD || (_node_prefs && _node_prefs->keyboard_cardkb_compact)) &&
-                      _kb.inPlainGridState();
+  // entirely and guarantees joystick-free operation. Arrows, Tab, and plain
+  // Enter are emitted as dequeue-time tokens (KEY_KB_COMPACT_*) when Compact is
+  // enabled, and resolved in UITask::loop() against the live keyboard/PIN state
+  // so burst-queued bytes on e-ink never read stale visibility/PIN state, never
+  // bypass alarm/SOS dismissal, and work after switching unlock PIN pad to ABC.
+  const bool compact_pref = KB_BUILTIN_KEYBOARD || (_node_prefs && _node_prefs->keyboard_cardkb_compact);
 
   char key;
   if (raw == 0xA3) {          // Fn+Enter -- submit the field
     key = KEY_KB_ENTER;
-  } else if (compact_grid && (raw == (uint8_t)KEY_LEFT || raw == (uint8_t)KEY_UP ||
-                              raw == (uint8_t)KEY_DOWN || raw == (uint8_t)KEY_RIGHT)) {
-    char woke = checkDisplayOn((char)raw);   // already sets _next_refresh=0 when the display was on
-    if (woke && !_locked) _kb.moveCursorDirect((char)raw);
-    return;
+  } else if (compact_pref && raw == (uint8_t)KEY_LEFT) {
+    key = KEY_KB_COMPACT_LEFT;
+  } else if (compact_pref && raw == (uint8_t)KEY_UP) {
+    key = KEY_KB_COMPACT_UP;
+  } else if (compact_pref && raw == (uint8_t)KEY_DOWN) {
+    key = KEY_KB_COMPACT_DOWN;
+  } else if (compact_pref && raw == (uint8_t)KEY_RIGHT) {
+    key = KEY_KB_COMPACT_RIGHT;
   } else if (raw == 0x09) {   // Tab -- Hold-Enter equivalent, inside the keyboard too
-    if (compact_grid) {
-      char woke = checkDisplayOn((char)raw);
-      if (woke && !_locked) _kb.openPlaceholders();
-      return;
-    }
-    key = KEY_CONTEXT_MENU;
+    key = compact_pref ? KEY_KB_COMPACT_TAB : KEY_CONTEXT_MENU;
   } else if (raw == 0x80) {
     // Fn+Esc -- CardKB's lock/unlock gesture: a single press toggles _locked
     // directly (unlike the physical Hold-Back+3xEnter combo's 3-press
@@ -203,15 +194,10 @@ void UITask::handleCardKBByte(uint8_t raw) {
     toggleLock();
     return;
   } else if (keyIsFn((char)raw)) {   // Fn+<key>: an accent, a letter beside the key, the other script
-    char woke = checkDisplayOn((char)raw);
-    if (_kb.isVisible()) enqueueKey(woke);   // the keyboard's only (KeyboardWidget::handleKey())
+    enqueueKey(checkDisplayOn((char)raw));   // dropped at dequeue time when keyboard is not active
     return;
   } else {
-    // Plain Enter would otherwise commit whatever grid cell row/col happen to
-    // be frozen at (there's no grid navigation to have deliberately landed on
-    // one in Compact) -- submit instead, same as Fn+Enter. Backspace/ASCII
-    // passthrough is unaffected by Compact either way.
-    key = (compact_grid && raw == (uint8_t)KEY_ENTER) ? KEY_KB_ENTER : (char)raw;
+    key = (compact_pref && raw == (uint8_t)KEY_ENTER) ? KEY_KB_COMPACT_ENTER : (char)raw;
   }
   enqueueKey(checkDisplayOn(key));
 #endif
@@ -227,7 +213,7 @@ void UITask::handleCardKBByte(uint8_t raw) {
 // those keys type nothing, so there they are the arrows and Back without Fn,
 // Backspace Back too, and Alt+<letter> does nothing.
 void UITask::handleCardputerKey(uint8_t k) {
-  if (!_kb.isVisible()) {
+  if (!_unlock_kb && !_kb.isVisible()) {
     if (keyIsAltLetter((char)k)) return;
     switch (k) {
       case ';':  k = (uint8_t)KEY_UP;    break;

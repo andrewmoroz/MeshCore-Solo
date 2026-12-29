@@ -66,6 +66,7 @@ void UITask::mapRegionPopup(int idx) {
 
 void UITask::mapRegionAction(uint8_t act) {
   using namespace regions;
+  if (act != A_SHOW && kidBlock()) return;
   if (s_sel < 0 || s_sel >= mapview::s_vpacks.count()) return;
   const mapview::VectorPacks::Pack& p = mapview::s_vpacks.at(s_sel);
   switch (act) {

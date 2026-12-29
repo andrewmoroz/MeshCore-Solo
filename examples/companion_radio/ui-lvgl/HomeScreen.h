@@ -129,6 +129,7 @@ static void readSensors(SensorManager& sm) {
 
 static void onFieldHold(lv_event_t* e) {
   lv_indev_wait_release(lv_indev_active());   // the hold isn't also a tap
+  if (s_ui->kidBlock()) return;
   pickerOpen(s_field_pick[(int)(uintptr_t)lv_event_get_user_data(e)]);
 }
 static void onFieldTap(lv_event_t* e) { s_ui->homeFieldOpen((int)(uintptr_t)lv_event_get_user_data(e)); }
@@ -438,6 +439,7 @@ static void editTile(lv_obj_t* box, int pos) {
 
 void UITask::homeEdit(bool on) {
   using namespace home;
+  if (on && kidBlock()) return;
   dragEnd();
   s_edit = on;
   if (on) {
@@ -454,6 +456,7 @@ void UITask::homeEdit(bool on) {
 
 void UITask::homeAppDrop(int from, int to) {
   using namespace home;
+  if (kidModeActive()) { setHomePage(s_page); return; }
   if (from == to || from < 0 || to < 0 || from >= APP_COUNT || to >= APP_COUNT) { setHomePage(s_page); return; }
   char c = s_order[from];
   if (from < to) memmove(s_order + from, s_order + from + 1, to - from);
@@ -465,6 +468,7 @@ void UITask::homeAppDrop(int from, int to) {
 
 void UITask::homeAppToggle(int pos) {
   using namespace home;
+  if (kidModeActive()) { setHomePage(s_page); return; }
   if (pos < 0 || pos >= APP_COUNT || APP_LIST[orderApp(pos)].id == ALWAYS) return;
   s_order[pos] = orderShown(pos) ? tolower((unsigned char)s_order[pos]) : toupper((unsigned char)s_order[pos]);
   s_order_dirty = true;
@@ -552,12 +556,17 @@ void UITask::homeSwipePoll() {
   lv_point_t p;
   lv_indev_get_point(in, &p);
   if (!down) { home::s_touching = false; return; }
+  if (_nav_overlay || ringOpen() || sosViewOpen() || locked()) {
+    home::s_touching = true;
+    home::s_swiped = true;
+    return;
+  }
   if (!home::s_touching) {
     home::s_touching = true;
     home::s_start = p;
     // A touch on the top layer (the status bar), or anywhere while the quick
-    // panel is out (it's on the screen then, QuickPanel.h: its slider), isn't
-    // Home's: a sideways drag there would end it and turn the page under it.
+    // panel or a modal popup is out, isn't Home's: a sideways drag there would
+    // end it and turn the page under it.
     home::s_swiped = quickPanelOpen() || lv_indev_search_obj(lv_layer_top(), &p) != nullptr;
     return;
   }
@@ -662,6 +671,7 @@ void UITask::buildHomeClock(lv_obj_t* box) {
 }
 
 void UITask::homeFieldSet(int slot, int f) {
+  if (kidBlock()) return;
   if (!_prefs || slot < 0 || slot >= home::FIELDS || f < 0 || f >= telemetry::COUNT) return;
   _prefs->dashboard_fields[slot] = (uint8_t)f;
   prefsSave();
@@ -972,7 +982,7 @@ void UITask::homeMapLoop() {
 }
 
 int UITask::unreadTotal() {
-  return _core->dmUnreadTotal() + _core->history.getTotalChannelUnread() + _core->roomUnread();
+  return _core->dmUnreadTotal() + _core->visibleChannelUnread() + _core->roomUnread();
 }
 
 // A sum of what the open page is built from: the unread count (its badges), and
@@ -989,6 +999,8 @@ uint32_t UITask::homeShows() {
     const int unread = unreadTotal();
     add(&unread, sizeof(unread));
     if (s_page == FAVS && _prefs) {
+      const uint8_t kid_state[2] = { kidModeActive() ? (uint8_t)1 : (uint8_t)0, _core->kidAllowedChannel() };
+      add(kid_state, sizeof(kid_state));
       add(_prefs->favourite_contacts, sizeof(_prefs->favourite_contacts));
       add(_prefs->favourite_kinds, sizeof(_prefs->favourite_kinds));
     }

@@ -20,13 +20,17 @@ template <class T> static T* psramBuf(size_t n) { return (T*)calloc(n, sizeof(T)
 namespace lvport {
 enum { NET_DOWN, NET_UP, NET_FAILED };
 static bool mountStorage() { return true; }
+static bool s_wifi_allowed = true;
+static bool wifiAllowed() { return s_wifi_allowed; }
+static int  s_net_state = NET_UP;
+static int  s_net_end = 0;
 static std::string s_url, s_answer;
 static std::vector<std::string> s_asked;
 static std::set<std::string> s_broken;          // urls the server answers with a 404
 static std::map<std::string, std::string> s_bodies;   // answers other than a plain tile
-static int  netState() { return NET_UP; }
+static int  netState() { return s_net_state; }
 static void netBegin(const char*, const char*) {}
-static void netEnd() {}
+static void netEnd() { s_net_end++; }
 static int  fetchStart(const char* url) { s_url = url; s_asked.push_back(url); return 1; }
 static int  fetchPoll() { return s_broken.count(s_url) ? -404 : 200; }
 static const uint8_t* fetchData(size_t& n) {
@@ -75,6 +79,9 @@ protected:
     char p[] = "/tmp/tilesXXXXXX";
     s_dir = mkdtemp(p);
     root = s_dir + "/maps";
+    lvport::s_wifi_allowed = true;
+    lvport::s_net_state = lvport::NET_UP;
+    lvport::s_net_end = 0;
     lvport::s_asked.clear();
     lvport::s_broken.clear();
     lvport::s_bodies.clear();
@@ -178,6 +185,80 @@ TEST_F(TileDownload, ADamagedTrailsTileIsNotAnEmptyOne) {
   lvport::s_bodies["trails" + std::string(at)] = "\x89PNG empty";
   { TileDownloader d(root.c_str()); d.start(one, "", "", false, 1); run(d); EXPECT_EQ(d.failed(), 0u); }
   EXPECT_EQ(size(file), 0);
+}
+
+TEST_F(TileDownload, LiveTilesUseNetReleaseCallbackAndHonourWifiAllowed) {
+  static int release_calls = 0;
+  release_calls = 0;
+  TileDownloader d(root.c_str());
+  d.setNetRelease([]() { release_calls++; });
+
+  // Disabling WiFi mid-session disarms live tiles via releaseNet() without direct netEnd().
+  d.liveBegin("TestNet", "secret");
+  ASSERT_TRUE(d.liveOn());
+  d.liveRequest(8, 141, 86, 0);
+  d.loop();   // LV_IDLE -> LV_CONNECTING
+  EXPECT_TRUE(d.liveNet());
+  d.loop();   // LV_CONNECTING -> LV_UP
+  EXPECT_TRUE(d.liveNet());
+  lvport::s_wifi_allowed = false;
+  d.loop();
+  EXPECT_FALSE(d.liveOn());
+  EXPECT_FALSE(d.liveNet());
+  EXPECT_EQ(lvport::s_net_end, 0);
+  EXPECT_GE(release_calls, 1);
+
+  // Three consecutive live tile failures enter LV_BACKOFF: liveNet() becomes false and releaseNet() runs.
+  lvport::s_wifi_allowed = true;
+  release_calls = 0;
+  lvport::s_broken.insert("base/8/141/87");
+  lvport::s_broken.insert("base/8/141/88");
+  lvport::s_broken.insert("base/8/141/89");
+  d.liveBegin("TestNet", "secret");
+  d.liveRequest(8, 141, 87, 0);
+  d.liveRequest(8, 141, 88, 0);
+  d.liveRequest(8, 141, 89, 0);
+  for (int i = 0; i < 20 && release_calls == 0; i++) { d.loop(); s_ms += 100; }
+  EXPECT_GE(release_calls, 1);
+  EXPECT_FALSE(d.liveNet());
+  EXPECT_EQ(lvport::s_net_end, 0);
+  d.liveEnd();
+
+  // Link drop while LV_UP with empty queue releases WiFi via releaseNet() instead of leaking WIFI_STA.
+  release_calls = 0;
+  lvport::s_net_state = lvport::NET_UP;
+  d.liveBegin("TestNet", "secret");
+  d.liveRequest(8, 141, 90, 0);
+  d.loop();   // LV_IDLE -> LV_CONNECTING
+  d.loop();   // LV_CONNECTING -> LV_UP
+  d.loop();   // fetch 8/141/90
+  d.loop();   // finish fetch -> queue empty, still LV_UP
+  ASSERT_TRUE(d.liveNet());
+  lvport::s_net_state = lvport::NET_FAILED;
+  d.loop();   // link drop -> LV_IDLE + releaseNet()
+  EXPECT_FALSE(d.liveNet());
+  EXPECT_GE(release_calls, 1);
+  EXPECT_EQ(lvport::s_net_end, 0);
+  d.liveEnd();
+
+  // setWifiBusy() defers live-tile connection while another WiFi user owns the link.
+  static bool wifi_busy = true;
+  wifi_busy = true;
+  d.setWifiBusy([]() { return wifi_busy; });
+  lvport::s_net_state = lvport::NET_UP;
+  d.liveBegin("TestNet", "secret");
+  d.liveRequest(8, 141, 91, 0);
+  d.loop();
+  d.loop();
+  EXPECT_FALSE(d.liveNet());
+  wifi_busy = false;
+  d.loop();
+  EXPECT_TRUE(d.liveNet());
+  // Failed TileDownloader::start() validation does not clear liveNet() or leak WiFi.
+  TileArea bad_zoom = { 19.0, 49.0, 21.0, 51.0, 20, 19 };
+  EXPECT_FALSE(d.start(bad_zoom, "TestNet", "secret", false, 0));
+  EXPECT_TRUE(d.liveNet());
+  d.liveEnd();
 }
 
 }  // namespace

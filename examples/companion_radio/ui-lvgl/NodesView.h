@@ -95,6 +95,7 @@ void UITask::setNearbySort(bool last_heard) {
 }
 
 void UITask::startNearbyScan() {
+  if (kidBlock()) return;
   _scanning = true;
   _scan_until_ms = millis() + 8000;
   _next_nearby.in(250);
@@ -337,16 +338,22 @@ void UITask::openNode(int row) {
 
 static lv_obj_t* s_nd_fav = nullptr;
 static void nodeFavText() {
-  if (s_nd_fav) lv_label_set_text(s_nd_fav, s_node.fav ? TR("Remove from favourites") : TR("Add to favourites"));   // the star in its icon column
+  const bool fav = s_ui && !s_ui->kidModeActive() && s_node.fav;
+  if (s_nd_fav) lv_label_set_text(s_nd_fav, fav ? TR("Remove from favourites") : TR("Add to favourites"));   // the star in its icon column
 }
 
 // One of the node's "Can ask for" switches; user data = its TELEM_PERM_* bit.
 static void onNodeTelemSwitch(lv_event_t* e) {
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
   ContactInfo* ci = the_mesh.lookupContactByPubKey(s_node.pub_key, PUB_KEY_SIZE);
   if (!ci) return;
   uint8_t bit = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+  if (s_ui && s_ui->kidBlock()) {
+    lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
   uint8_t perms = contactctl::telemetry(*ci);
-  if (lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED)) perms |= bit; else perms &= ~bit;
+  if (lv_obj_has_state(sw, LV_STATE_CHECKED)) perms |= bit; else perms &= ~bit;
   contactctl::setTelemetry(s_node.pub_key, perms);
 }
 
@@ -403,7 +410,7 @@ void UITask::buildNode() {
     if (contact && e.has_key) actionRow(g, i18n::Join(UI_SYMBOL_TACK "  ", TR("Pin to Home")), onNodeAction, (void*)(uintptr_t)NODE_PIN);
     ContactInfo* ci = (contact && e.has_key) ? the_mesh.lookupContactByPubKey(e.pub_key, PUB_KEY_SIZE) : nullptr;
     if (ci) actionRow(g, i18n::Join(UI_SYMBOL_ROUTE "  ", TR("Route and trace")), onNodeAction, (void*)(uintptr_t)NODE_ROUTE);
-    if (ci && contactctl::hasPath(*ci))
+    if (ci && the_mesh.contactOutPathForUi(*ci) != OUT_PATH_UNKNOWN)
       _node_path_lbl = actionRow(g, i18n::Join(LV_SYMBOL_REFRESH "  ", TR("Reset path")), onNodeAction, (void*)(uintptr_t)NODE_RESET_PATH);
     if (ci) actionRow(g, i18n::Join(LV_SYMBOL_UPLOAD "  ", TR("Share with nodes in range")), onNodeAction, (void*)(uintptr_t)NODE_SHARE);
     if (contact) _node_delete_lbl = actionRow(g, i18n::Join(LV_SYMBOL_TRASH "  ", TR("Delete contact")), onNodeAction,
@@ -419,7 +426,7 @@ void UITask::buildNode() {
       { TRN("Location"), nullptr, TELEM_PERM_LOCATION },
       { TRN("Sensors"), nullptr, TELEM_PERM_ENVIRONMENT },
     };
-    uint8_t perms = contactctl::telemetry(*ci);
+    uint8_t perms = kidModeActive() ? 0 : contactctl::telemetry(*ci);
     for (const auto& t : T) {
       switchRow(g, i18n::tr(t.text), i18n::tr(t.sub), perms & t.bit, onNodeTelemSwitch, (void*)(uintptr_t)t.bit);
     }
@@ -450,7 +457,8 @@ void UITask::refreshNode() {
   if (!known) tag(TR("not a contact"));
   if (e.is_sos) tag(e.live_verified ? TR("SOS position") : TR("SOS position (channel)"));
   else if (e.is_live) tag(e.live_verified ? TR("live position") : TR("live position (channel)"));
-  if (e.fav) tag(TR("favourite"));
+  if (!kidModeActive() && e.fav) tag(TR("favourite"));
+  nodeFavText();
   if (status[0] >= 'a' && status[0] <= 'z') status[0] -= 'a' - 'A';
   int32_t lat, lon;
   int bearing = -1;
@@ -484,8 +492,10 @@ void UITask::refreshNode() {
   infoSet(s_nd_id, id);
   ContactInfo ci;
   int hops = -1;
-  if (!_node_from_scan && e.contact_idx >= 0 && the_mesh.getContactByIdx(e.contact_idx, ci))
-    hops = ci.out_path_len == 0xFF ? 0xFF : (ci.out_path_len & 63);
+  if (!_node_from_scan && e.contact_idx >= 0 && the_mesh.getContactByIdx(e.contact_idx, ci)) {
+    const uint8_t plen = the_mesh.contactOutPathForUi(ci);
+    hops = plen == OUT_PATH_UNKNOWN ? 0xFF : (plen & 63);
+  }
   nodeVizSet(bearing, hops);
 
   nodeStatusShow(*_core, _prefs && _prefs->units_imperial);
@@ -510,6 +520,7 @@ void UITask::refreshNode() {
 }
 
 void UITask::nodeAction(uint8_t action) {
+  if (kidBlock()) return;
   NearbyModel::Entry& e = s_node;
   switch (action) {
     case NODE_MSG:

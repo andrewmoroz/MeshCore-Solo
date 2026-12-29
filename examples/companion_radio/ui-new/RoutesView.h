@@ -177,7 +177,10 @@ public:
       const Row& r = _rows[_sel];
       if (r.slot == guide().slot()) {
         if (pick == 0) openGuide();
+        else if (_task->kidModeActive()) _task->showKidLocked();
         else           { guide().stop(); _task->showAlert(TR("Route stopped"), 1000); }
+      } else if (_task->kidModeActive()) {
+        _task->showKidLocked();
       } else if (pick == 0 || pick == 1) {
         follow(r.slot, pick == 1);
       } else {

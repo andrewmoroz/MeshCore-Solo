@@ -75,6 +75,7 @@ static uint16_t* s_pick_raw = psramBuf<uint16_t>(PICK_MAX);   // their raw table
 // Home > Admin: every repeater and room server, favourites first (ui-new's
 // Tools > Admin picker); the session is the same as from node detail.
 void UITask::showAdminPick() {
+  if (kidBlock()) return;
   _screen = SCR_ADMIN_PICK;
   buildAdminPick();
 }
@@ -83,13 +84,14 @@ void UITask::buildAdminPick() {
   lv_obj_t* body = newScreen(TR("Admin"), true);
   vlist::attach(body);
   vlist::begin(body);
+  const bool kid = kidModeActive();
   int rows = 0;
-  for (int pass = 0; pass < 2; pass++) {   // favourites first
+  for (int pass = kid ? 1 : 0; pass < 2; pass++) {   // favourites first
     for (int i = 0; i < the_mesh.getNumContacts() && rows < adminview::PICK_MAX; i++) {
       ContactInfo c;
       if (!the_mesh.getContactByIdx(MAX_ANON_CONTACTS + i, c)) continue;
       if (c.type != ADV_TYPE_REPEATER && c.type != ADV_TYPE_ROOM) continue;
-      if (contactctl::favourite(c) != (pass == 0)) continue;
+      if (!kid && contactctl::favourite(c) != (pass == 0)) continue;
       memcpy(adminview::s_pick[rows], c.id.pub_key, PUB_KEY_SIZE);
       adminview::s_pick_raw[rows] = (uint16_t)(MAX_ANON_CONTACTS + i);
       rows++;
@@ -106,7 +108,8 @@ void UITask::buildAdminPick() {
         return;
       }
       char name[48];
-      textfit::fmt(name, sizeof(name), "%s%s", contactctl::favourite(c) ? UI_SYMBOL_STAR "  " : "", c.name);
+      const bool fav = s_ui && !s_ui->kidModeActive() && contactctl::favourite(c);
+      textfit::fmt(name, sizeof(name), "%s%s", fav ? UI_SYMBOL_STAR "  " : "", c.name);
       rowSet(row, name, c.type == ADV_TYPE_ROOM ? TR("Room server") : TR("Repeater"));
     },
   };
@@ -119,12 +122,14 @@ void UITask::buildAdminPick() {
 }
 
 void UITask::adminPick(int row) {
+  if (kidBlock()) return;
   if (row < 0 || row >= adminview::PICK_MAX) return;
   openAdmin(adminview::s_pick[row]);
 }
 
 // Node detail > Admin.
 void UITask::openAdmin(const uint8_t* pub_key) {
+  if (kidBlock()) return;
   ContactInfo ci;
   if (!MessageHistory::contactByPrefix(pub_key, ci)) return;
   _core->admin.start(ci);
@@ -132,6 +137,11 @@ void UITask::openAdmin(const uint8_t* pub_key) {
   adminview::s_tab = admin::TAB_SYSTEM;
   _screen = SCR_ADMIN;
   buildAdmin();
+}
+
+void UITask::adminDetach() {
+  if (adminview::s_pw) lv_textarea_set_text(adminview::s_pw, "");
+  adminview::clear();
 }
 
 void UITask::adminLeave() {
@@ -215,7 +225,7 @@ void UITask::adminTab(int tab) {
 
 void UITask::adminLogin(bool ok) {
   using namespace adminview;
-  if (!ok) { adminLeave(); return; }
+  if (!ok || kidBlock()) { adminLeave(); return; }
   if (!s_pw) return;
   _core->admin.login(lv_textarea_get_text(s_pw));   // a send failure comes back as LOGIN_FAILED
   buildAdmin();
@@ -228,6 +238,7 @@ void UITask::adminCancelWait() {
 
 void UITask::adminRow(int row) {
   using namespace adminview;
+  if (kidBlock()) return;
   AdminSession& S = _core->admin;
   if (S.state() != AdminSession::READY || row < 0 || row >= admin::rowCount(s_tab, S.target().type)) return;
   const admin::Field& f = admin::field(s_tab, row);
@@ -245,6 +256,7 @@ void UITask::adminRow(int row) {
 // Popup buttons: stepper, save, confirm.
 void UITask::adminValue(uint8_t act) {
   using namespace adminview;
+  if (kidBlock()) { navClosePopup(); return; }
   AdminSession& S = _core->admin;
   const admin::Field* f = S.currentField();
   switch (act) {
@@ -342,12 +354,14 @@ void UITask::adminTextPopup(const char* text, bool digits) {
   TextEntry t = { f ? i18n::tr(f->label) : TR("Command"), onAdminTextKb };
   t.text = text;
   t.max_bytes = S.textRoom();   // the whole command must fit in one mesh text
+  if (f && f->set_prefix && !strcmp(f->set_prefix, "password")) t.password = true;
   if (digits) { t.accepted = "0123456789."; t.symbols = true; }
   if (f && f->isCustom()) t.hint = TR("e.g. get advert.interval");
   navTextEntry(t);
 }
 
 void UITask::adminTextDone(bool ok) {
+  if (ok && kidBlock()) { navClosePopup(); return; }
   AdminSession& S = _core->admin;
   const admin::Field* f = S.currentField();
   if (ok && _nav_ta && f) {

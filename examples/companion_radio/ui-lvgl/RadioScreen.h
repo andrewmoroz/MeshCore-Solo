@@ -66,11 +66,41 @@ static lv_obj_t* rowSegmented(lv_obj_t* row, const char** map, int sel, int widt
 }  // namespace radioview
 
 static void onRadioDropdown(lv_event_t* e) {
-  s_ui->radioSet((int)(uintptr_t)lv_event_get_user_data(e), choiceSelected((lv_obj_t*)lv_event_get_target(e)));
+  const int which = (int)(uintptr_t)lv_event_get_user_data(e);
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    using namespace radioview;
+    NodePrefs* p = the_mesh.getNodePrefs();
+    int cur = 0;
+    if (p) {
+      switch (which) {
+        case R_PRESET: cur = radioctl::currentPreset(p) + 1; break;
+        case R_SF:     cur = p->sf >= 5 && p->sf <= 12 ? p->sf - 5 : 0; break;
+        case R_BW:     cur = nearestBwIndex(p->bw); break;
+        case R_CR:     cur = p->cr >= 5 && p->cr <= 8 ? p->cr - 5 : 0; break;
+        case R_TX: {
+          int tx = p->tx_power_dbm < TX_MIN ? TX_MIN : p->tx_power_dbm > TX_MAX ? TX_MAX : p->tx_power_dbm;
+          cur = tx - TX_MIN;
+          break;
+        }
+        case R_PS:     cur = p->rx_powersave <= 2 ? p->rx_powersave : 0; break;
+      }
+    }
+    choiceSetSelected(dd, cur);
+    return;
+  }
+  s_ui->radioSet(which, choiceSelected(dd));
 }
 static void onRadioSwitch(lv_event_t* e) {
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p && p->tx_apc) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
   s_ui->radioSet((int)(uintptr_t)lv_event_get_user_data(e),
-                 lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED) ? 1 : 0);
+                 lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0);
 }
 static void onRadioFreq(lv_event_t* e)   { (void)e; s_ui->radioFreqPopup(false); }
 static void onRadioFreqKb(lv_event_t* e) { s_ui->radioFreqDone(lv_event_get_code(e) == LV_EVENT_READY); }
@@ -130,6 +160,7 @@ void UITask::radioGroup(int i) {
 
 void UITask::radioSet(int which, int v) {
   using namespace radioview;
+  if (kidBlock()) { rebuildSoon(&UITask::rebuildRadio); return; }
   NodePrefs* p = _prefs;
   if (!p) return;
   switch (which) {
@@ -159,6 +190,7 @@ void UITask::rebuildRadio() {
 
 void UITask::radioFreqPopup(bool repeater) {
   using namespace radioview;
+  if (kidBlock()) return;
   if (s_overlay) return;
   s_freq_rpt = repeater;
   lv_obj_t* panel = popupOpen(screen(), POP_TOP, s_overlay);
@@ -186,6 +218,7 @@ void UITask::radioFreqPopup(bool repeater) {
 
 void UITask::radioFreqDone(bool ok) {
   using namespace radioview;
+  if (ok && kidBlock()) ok = false;
   if (ok && s_ta) {
     float lo, hi;
     radio_driver.getFreqBounds(lo, hi);
@@ -201,6 +234,10 @@ void UITask::radioFreqDone(bool ok) {
 
 void UITask::radioCloseFreq() {
   if (radioview::s_overlay) lvport::deleteLater(radioview::s_overlay);
+  radioview::s_overlay = radioview::s_ta = nullptr;
+}
+
+void UITask::radioDetach() {
   radioview::s_overlay = radioview::s_ta = nullptr;
 }
 

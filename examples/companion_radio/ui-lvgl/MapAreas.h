@@ -77,7 +77,7 @@ static void onZPlus(lv_event_t* e)    { (void)e; s_ui->areaSelectZmax(+1); }
 static void onTrailsChip(lv_event_t* e) { (void)e; s_trails = !s_trails; s_ui->areaLayout(); }
 static void onArea(lv_event_t* e)     { s_ui->mapAreaPopup((int)(intptr_t)lv_event_get_user_data(e)); }
 static void onNewArea(lv_event_t* e)  { (void)e; s_ui->areaSelectBegin(); }
-static void onDlOpen(lv_event_t* e)   { (void)e; s_ui->navClosePopup(); s_ui->mapDownloadPopup(); }
+static void onDlOpen(lv_event_t* e)   { (void)e; if (s_ui->kidBlock()) return; s_ui->navClosePopup(); s_ui->mapDownloadPopup(); }
 static void onAct(lv_event_t* e)      { s_ui->mapAreaAction((uint8_t)(uintptr_t)lv_event_get_user_data(e)); }
 static void onRenameKb(lv_event_t* e) { s_ui->mapAreaRenameDone(lv_event_get_code(e) == LV_EVENT_READY); }
 
@@ -202,6 +202,7 @@ void UITask::areaBuildLayer(lv_obj_t* body) {
 // frame over the middle of the view.
 void UITask::areaSelectBegin() {
   using namespace areas;
+  if (kidBlock()) return;
   if (_nav_overlay) navClosePopup();
   if (_dl_overlay) mapDownloadClose();
   if (!_map_area || !s_layer || s_sel) return;
@@ -249,13 +250,24 @@ void UITask::areaSelectBegin() {
   areaLayout();
 }
 
+static void areaObjsForget() {
+  using namespace areas;
+  s_sel = false;
+  s_show = -1;
+  s_drawn = false;
+  s_preview = false;
+  s_idx = -1;
+  s_layer = s_bar = s_info = s_zoom = s_trails_btn = s_del_lbl = nullptr;
+  for (lv_obj_t*& h : s_handle) h = nullptr;
+}
+
 void UITask::areaSelectEnd() {
   using namespace areas;
   s_sel = false;
-  if (s_bar) lvport::deleteLater(s_bar);
+  if (s_bar && _map_area) lvport::deleteLater(s_bar);
   s_bar = s_info = s_zoom = s_trails_btn = nullptr;
   for (lv_obj_t* h : s_handle) if (h && _map_area) lv_obj_set_hidden(h, true);
-  if (s_layer) lv_obj_invalidate(s_layer);
+  if (s_layer && _map_area) lv_obj_invalidate(s_layer);
 }
 
 bool UITask::areaSelecting() const { return areas::s_sel; }
@@ -325,11 +337,16 @@ void UITask::areaLayout() {
 bool UITask::areaStartDownload(const mapview::TileArea& box, bool force, bool trails) {
   char ssid[33], pass[65];
   if (mapview::s_dl.active()) { showToast(TR("A download is running")); return false; }
+  if (wifiInUse()) { showToast(TR("WiFi busy (a download or an update) - try later")); return false; }
   if (!lvport::wifiAllowed()) { showToast(TR("WiFi is off - Settings > WiFi")); return false; }
   if (!lvport::loadWifi(ssid, sizeof(ssid), pass, sizeof(pass))) { showToast(TR("Pick a WiFi network first - Settings > WiFi"), 3000); return false; }
   if (!lvport::mountStorage()) { showToast(TR("No SD card")); return false; }
   crashlog::note("tiles download");
-  if (!mapview::s_dl.start(box, ssid, pass, force, trails ? 1 : 0)) { showToast(mapview::s_dl.message()); return false; }
+  _wifi_claiming = true;
+  wifiPreemptPassive();
+  const bool ok = mapview::s_dl.start(box, ssid, pass, force, trails ? 1 : 0);
+  _wifi_claiming = false;
+  if (!ok) { wifiReleaseIfIdle(); showToast(mapview::s_dl.message()); return false; }
   return true;
 }
 
@@ -430,6 +447,7 @@ void UITask::areaPreviewEnd() {
 
 void UITask::mapAreaAction(uint8_t act) {
   using namespace areas;
+  if (kidBlock()) return;
   if (s_idx < 0 || s_idx >= mapview::s_areas.count()) return;
   mapview::MapArea m = mapview::s_areas.at(s_idx);
   bool trails = m.flags & mapview::AreaStore::F_TRAILS;
@@ -475,6 +493,7 @@ void UITask::mapAreaAction(uint8_t act) {
 
 void UITask::mapAreaRenameDone(bool ok) {
   using namespace areas;
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (ok && _nav_ta) mapview::s_areas.rename(s_idx, lv_textarea_get_text(_nav_ta));
   navClosePopup();
   mapAreasPopup();

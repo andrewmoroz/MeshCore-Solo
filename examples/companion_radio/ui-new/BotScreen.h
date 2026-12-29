@@ -109,6 +109,15 @@ public:
     refreshRooms();
   }
 
+  bool rowRedacted(Kind k) const {
+    if (!_task->kidModeActive()) return false;
+    if (_tab == botcfg::TAB_ROOM || _tab == botcfg::TAB_DIRECT) return true;
+    if (_tab == botcfg::TAB_CHANNEL && k != botcfg::CH_SLOT) {
+      return !_prefs || !_task->kidChannelAllowed(*_prefs->botCh(botcfg::s_ch_slot).idx);
+    }
+    return false;
+  }
+
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
     display.setColor(UIColor::primary_txt);
@@ -120,7 +129,7 @@ public:
 
     // Reply counter, right-aligned in the header — reserve its width from the
     // tab bar before drawing so a right-side tab can't run under it.
-    uint16_t sent = the_mesh.botReplyCount();
+    uint16_t sent = _task->kidModeActive() ? 0 : the_mesh.botReplyCount();
     char cbuf[12];
     int  cw = 0;
     if (sent > 0) {
@@ -145,24 +154,34 @@ public:
       int cap;
       const char* txt = botcfg::text(_prefs, r.kind, cap);
       const uint8_t* fl = botcfg::flag(_prefs, r.kind);
+      const bool redacted = rowRedacted(r.kind);
       char name[32];
       const char* shown = "";
       if (fl) {
-        shown = botcfg::isScope(r.kind) ? (*fl ? TR("Fav") : TR("All")) : (*fl ? "ON" : "OFF");
+        if (redacted) shown = botcfg::isScope(r.kind) ? TR("All") : "OFF";
+        else shown = botcfg::isScope(r.kind) ? (*fl ? TR("Fav") : TR("All")) : (*fl ? "ON" : "OFF");
       } else if (txt) {
-        shown = botcfg::shownText(txt, botcfg::isTrigger(r.kind));
+        shown = redacted ? TR("Disabled") : botcfg::shownText(txt, botcfg::isTrigger(r.kind));
       } else if (const uint16_t* off = botcfg::cmdOff(_prefs, r.kind)) {
-        botcmd::shown(*off, botcfg::actionsOn(_prefs, r.kind), name, sizeof(name));
-        shown = name;
+        if (redacted) {
+          shown = TR("Disabled");
+        } else {
+          botcmd::shown(*off, botcfg::actionsOn(_prefs, r.kind), name, sizeof(name));
+          shown = name;
+        }
       } else if (r.kind == botcfg::GAP) {
         shown = botcfg::GAP_LABELS[_prefs->bot_gap_idx];
       } else if (r.kind == botcfg::CH_SLOT) {
         shown = i18n::tr(botcfg::CH_SLOT_LABELS[botcfg::s_ch_slot]);
       } else if (r.kind == botcfg::CHANNEL || r.kind == botcfg::ROOM) {
-        bool any = r.kind == botcfg::CHANNEL ? _num_channels > 0 : _num_rooms > 0;
-        bool ok = r.kind == botcfg::CHANNEL ? botcfg::channelName(_prefs, name, sizeof(name))
-                                            : botcfg::roomName(_prefs, name, sizeof(name));
-        shown = !any ? TR("(none)") : !ok ? "?" : name;
+        if (redacted) {
+          shown = TR("Disabled");
+        } else {
+          bool any = r.kind == botcfg::CHANNEL ? _num_channels > 0 : _num_rooms > 0;
+          bool ok = r.kind == botcfg::CHANNEL ? botcfg::channelName(_prefs, name, sizeof(name))
+                                              : botcfg::roomName(_prefs, name, sizeof(name));
+          shown = !any ? TR("(none)") : !ok ? "?" : name;
+        }
       } else if (botcfg::isHour(r.kind)) {
         char hb[10];
         if (botcfg::quietOff(_prefs)) textfit::copy(hb, sizeof(hb), TR("Off"));
@@ -183,6 +202,10 @@ public:
   // Log tab: the bot's replies, newest first, one line each (the selected
   // one scrolls to show the rest).
   int renderLog(DisplayDriver& display) {
+    if (_task->kidModeActive()) {
+      display.drawTextCentered(display.width() / 2, display.height() / 2, TR("Disabled"));
+      return 2000;
+    }
     const BotLog& log = the_mesh.botLog();
     if (log.count() == 0) {
       display.drawTextCentered(display.width() / 2, display.height() / 2, TR("No replies yet"));
@@ -205,7 +228,7 @@ public:
   // One button: a click walks the tab's rows, then on to the next tab.
   char stepKey() override {
     if (_kb_row >= 0 || _cmd_off || _stepper_row >= 0) return KEY_DOWN;
-    const int n = botcfg::isLog(_tab) ? the_mesh.botLog().count() : botcfg::rowCount(_tab);
+    const int n = botcfg::isLog(_tab) ? (_task->kidModeActive() ? 0 : the_mesh.botLog().count()) : botcfg::rowCount(_tab);
     return _sel + 1 < n ? KEY_DOWN : KEY_RIGHT;
   }
   char stepBackKey() override {
@@ -253,7 +276,7 @@ public:
     if (keyIsPrev(c)) { tabbar::turn(_task->getDisplay(), botcfg::TAB_LABELS, _tab, -1); _tab = (_tab + botcfg::TAB_COUNT - 1) % botcfg::TAB_COUNT; _sel = _scroll = 0; return true; }
     if (keyIsNext(c)) { tabbar::turn(_task->getDisplay(), botcfg::TAB_LABELS, _tab, +1); _tab = (_tab + 1) % botcfg::TAB_COUNT;             _sel = _scroll = 0; return true; }
 
-    int n = botcfg::isLog(_tab) ? the_mesh.botLog().count() : botcfg::rowCount(_tab);
+    int n = botcfg::isLog(_tab) ? (_task->kidModeActive() ? 0 : the_mesh.botLog().count()) : botcfg::rowCount(_tab);
     if (n == 0) return up || down || enter;
     // drawList() reclamps _scroll from _sel every render.
     if (up)   { _sel = (_sel > 0) ? _sel - 1 : n - 1; return true; }
@@ -262,6 +285,7 @@ public:
     if (!enter) return false;
     if (botcfg::isLog(_tab)) return true;   // only read
     Kind k = tabRow(_tab, _sel).kind;
+    if (_task->kidBlock()) return true;
 
     if (uint8_t* fl = botcfg::flag(_prefs, k)) { *fl ^= 1; _dirty = true; return true; }
     if (uint16_t* off = botcfg::cmdOff(_prefs, k)) {

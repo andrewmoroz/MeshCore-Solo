@@ -126,6 +126,7 @@ static void onGpsAsk(lv_event_t* e) {
 
 bool UITask::gpsAsked(GpsAsk what) {
   if (!_core->gpsAvailable() || _core->gpsEnabled()) return false;
+  if (kidBlock()) return true;
   static const char* const NEEDS[] = {
     TRN("The trail is recorded from the GPS."), TRN("Live share sends the GPS position."), TRN("Track back follows the GPS."),
     TRN("The map finds you by the GPS."), TRN("This needs a GPS fix."),
@@ -139,6 +140,7 @@ bool UITask::gpsAsked(GpsAsk what) {
 // Just turned on: what asked for it. A position needs a fresh fix first (its
 // last one may be old), so a share or a mark is left for then.
 void UITask::gpsAskDone(GpsAsk what) {
+  if (kidBlock()) return;
   switch (what) {
     case GA_TRAIL:
       _core->trail.setActive(true);

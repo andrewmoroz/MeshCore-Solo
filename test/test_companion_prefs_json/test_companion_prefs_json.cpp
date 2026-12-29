@@ -222,6 +222,18 @@ TEST(NodePrefsJson, BoardSettingsGoToTheFemFields) {
   EXPECT_NE(std::string::npos, out.text.find("custom:{fan:\"2\"}"));
 }
 
+TEST(NodePrefsJson, KidChannelHash31BitRoundTrips) {
+  for (uint32_t v : { 1u, 0x55C0C560u, 0x7FFFFFFFu }) {
+    NodePrefs a, b;
+    a.kid_channel_hash = v;
+    StringOut out;
+    ASSERT_TRUE(a.saveSerial(out));
+    StringIn in(out.text);
+    ASSERT_TRUE(b.loadSerial(in)) << out.text;
+    EXPECT_EQ(b.kid_channel_hash, v) << out.text;
+  }
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

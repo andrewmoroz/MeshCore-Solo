@@ -227,7 +227,14 @@ void UITask::fillChats() {
       UITask* ui = s_ui;
       ChannelDetails ch;
       if (!the_mesh.getChannel((int)i, ch)) ch.name[0] = '\0';
-      char title[48], sub[64] = "";
+      char title[48];
+      if (ui->kidModeActive() && !ui->_core->kidChannelAllowed((int)i)) {
+        textfit::copy(title, sizeof(title), ch.name);
+        rowSet(row, title, TR("Disabled"), theme::TEXT_MUTED);
+        rowBadge(row, 0, false);
+        return;
+      }
+      char sub[64] = "";
       textfit::fmt(title, sizeof(title), "%s%s%s", chanctl::favourite(ui->_prefs, (int)i) ? UI_SYMBOL_STAR " " : "", ch.name,
                chanctl::notif(ui->_prefs, (int)i) == chanctl::NOTIF_MUTED ? "  " UI_SYMBOL_MUTE : "");
       if (ui->_core->history.histCountForChannel((int)i) > 0) {
@@ -236,11 +243,11 @@ void UITask::fillChats() {
         plainMentions(sub);
       }
       rowSet(row, title, sub[0] ? sub : NULL);
-      rowBadge(row, ui->_core->history.chUnread((int)i), ui->_core->history.chUnreadOverflow((int)i));
+      rowBadge(row, ui->_core->visibleChannelUnread((int)i), ui->_core->visibleChannelUnreadOverflow((int)i));
     },
   };
   bool ch_fav_only = _prefs && _prefs->ch_fav_only;
-  chatSection(body, TR("CHANNELS"), FOLD_CHANNELS, _core->history.getTotalChannelUnread(), CF_CHANNELS, ch_fav_only);
+  chatSection(body, TR("CHANNELS"), FOLD_CHANNELS, _core->visibleChannelUnread(), CF_CHANNELS, ch_fav_only);
   own();
   bool fav_first = !_prefs || _prefs->fav_sort;
   int ch_rows = 0;
@@ -269,11 +276,16 @@ void UITask::fillChats() {
     [](lv_obj_t* list) { return vRow(list, onOpenDMRow, onDMRowHold); },
     [](lv_obj_t* row, intptr_t r) {
       UITask* ui = s_ui;
+      char name[48];
+      contactName(s_dm_rows[r], name, sizeof(name));
+      if (ui->kidModeActive()) {
+        rowSet(row, name, TR("Disabled"), theme::TEXT_MUTED);
+        rowBadge(row, 0, false);
+        return;
+      }
       const DmHistEntry& e = ui->_core->history.dmAtPos(s_dm_pos[r]);
       ContactInfo c;
       bool known = s_dm_known[r] && MessageHistory::contactByPrefix(s_dm_rows[r], c);
-      char name[48];
-      contactName(s_dm_rows[r], name, sizeof(name));
       if (known && contactctl::favourite(c)) { char t[48]; textfit::fmt(t, sizeof(t), UI_SYMBOL_STAR " %s", name); strcpy(name, t); }
       if (known && contactctl::notif(ui->_prefs, c.id.pub_key) == contactctl::NOTIF_MUTED) strncat(name, "  " UI_SYMBOL_MUTE, sizeof(name) - strlen(name) - 1);
       char sub[64];
@@ -283,25 +295,30 @@ void UITask::fillChats() {
       rowBadge(row, ui->_core->dmUnread(s_dm_rows[r]), ui->_core->dmUnreadOverflow(s_dm_rows[r]));
     },
   };
+  const bool kid = kidModeActive();
   chatSection(body, TR("DIRECT"), FOLD_DIRECT, _core->dmUnreadTotal(), -1, false);
   own();
-  int rows = 0;
-  for (int j = 0; j < _core->history.dmHistCount() && rows < MessageHistory::DM_HIST_MAX && !chatFolded(FOLD_DIRECT); j++) {
-    int pos = _core->history.dmHistPosNewest(j);
-    const DmHistEntry& e = _core->history.dmAtPos(pos);
-    bool seen = false;
-    for (int r = 0; r < rows; r++) if (memcmp(s_dm_rows[r], e.prefix, 4) == 0) { seen = true; break; }
-    if (seen) continue;
-    ContactInfo c;
-    bool known = MessageHistory::contactByPrefix(e.prefix, c);
-    if (known && c.type == ADV_TYPE_ROOM) continue;   // rooms have their own section
-    memcpy(s_dm_rows[rows], e.prefix, 4);
-    s_dm_pos[rows] = (uint16_t)pos;
-    s_dm_known[rows] = known;
-    vlist::add(body, &DM, rows);
-    rows++;
+  if (kid) {
+    if (!chatFolded(FOLD_DIRECT)) { label(body, TR("Disabled"), THEME_FONT_SMALL, theme::TEXT_MUTED); own(); }
+  } else {
+    int rows = 0;
+    for (int j = 0; j < _core->history.dmHistCount() && rows < MessageHistory::DM_HIST_MAX && !chatFolded(FOLD_DIRECT); j++) {
+      int pos = _core->history.dmHistPosNewest(j);
+      const DmHistEntry& e = _core->history.dmAtPos(pos);
+      bool seen = false;
+      for (int r = 0; r < rows; r++) if (memcmp(s_dm_rows[r], e.prefix, 4) == 0) { seen = true; break; }
+      if (seen) continue;
+      ContactInfo c;
+      bool known = MessageHistory::contactByPrefix(e.prefix, c);
+      if (known && c.type == ADV_TYPE_ROOM) continue;   // rooms have their own section
+      memcpy(s_dm_rows[rows], e.prefix, 4);
+      s_dm_pos[rows] = (uint16_t)pos;
+      s_dm_known[rows] = known;
+      vlist::add(body, &DM, rows);
+      rows++;
+    }
+    if (rows == 0 && !chatFolded(FOLD_DIRECT)) { label(body, TR("No conversations yet - the pencil, top right"), THEME_FONT_SMALL, theme::TEXT_MUTED); own(); }
   }
-  if (rows == 0 && !chatFolded(FOLD_DIRECT)) { label(body, TR("No conversations yet - the pencil, top right"), THEME_FONT_SMALL, theme::TEXT_MUTED); own(); }
 
   // Room servers: tap logs in (saved password or ask) and opens; hold: options
   static const vlist::Kind ROOM = {
@@ -314,7 +331,13 @@ void UITask::fillChats() {
         rowSet(row, "?", NULL);   // deleted meanwhile
         return;
       }
-      char title[48], sub[64];
+      char title[48];
+      if (ui->kidModeActive()) {
+        textfit::copy(title, sizeof(title), c.name);
+        rowSet(row, title, TR("Disabled"), theme::TEXT_MUTED);
+        return;
+      }
+      char sub[64];
       textfit::fmt(title, sizeof(title), "%s%s", contactctl::favourite(c) ? UI_SYMBOL_STAR " " : "", c.name);
       if (ui->_core->history.dmHistCountForContact(c.id.pub_key) > 0) {
         const DmHistEntry& e = ui->_core->history.dmAtPos(ui->_core->history.dmHistEntryForContact(c.id.pub_key, 0));
@@ -330,13 +353,14 @@ void UITask::fillChats() {
   chatSection(body, TR("ROOMS"), FOLD_ROOMS, _core->roomUnread(), CF_ROOMS, room_fav_only);
   own();
   int nrooms = 0, total = the_mesh.getNumContacts();
-  for (int pass = fav_first ? 0 : 1; pass < 2 && !chatFolded(FOLD_ROOMS); pass++) {
+  const bool room_fav_first = fav_first && !kid;
+  for (int pass = room_fav_first ? 0 : 1; pass < 2 && !chatFolded(FOLD_ROOMS) && !(kid && room_fav_only); pass++) {
     for (int i = 0; i < total && nrooms < ROOM_ROWS_MAX; i++) {
       ContactInfo c;
       if (!the_mesh.getContactByIdx(MAX_ANON_CONTACTS + i, c) || c.type != ADV_TYPE_ROOM) continue;
       bool fav = contactctl::favourite(c);
       if (room_fav_only && !fav) continue;
-      if (fav_first && fav != (pass == 0)) continue;
+      if (room_fav_first && fav != (pass == 0)) continue;
       memcpy(s_room_rows[nrooms], c.id.pub_key, PUB_KEY_SIZE);
       s_room_raw[nrooms] = (uint16_t)(MAX_ANON_CONTACTS + i);
       vlist::add(body, &ROOM, nrooms);
@@ -355,13 +379,14 @@ void UITask::fillChats() {
 void UITask::chatFold(int which) {
   chatFolded(which);   // loaded
   s_chat_fold ^= 1 << which;
-  lvport::saveChatFold(s_chat_fold);
+  if (!kidModeActive()) lvport::saveChatFold(s_chat_fold);
   refreshChats();
 }
 
 // ── Contact picker (start a DM) ───────────────────────────────────────────────
 
 void UITask::showContacts() {
+  if (kidBlock()) return;
   _screen = SCR_CONTACTS;
   namefind::s_contacts[0] = '\0';
   buildContacts();

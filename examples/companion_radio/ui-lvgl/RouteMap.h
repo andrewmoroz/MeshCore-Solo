@@ -37,14 +37,16 @@ static uint8_t s_last_state = 0xFF;
 // An import: the file read and simplified off the main loop (a big GPX takes
 // seconds: the card, the ranking), then written to its slot by routeImportTick().
 enum : uint8_t { IMP_IDLE, IMP_READING, IMP_READ };
-static volatile uint8_t s_imp = IMP_IDLE;
+static uint8_t s_imp = IMP_IDLE;
+static uint8_t loadImp() { return __atomic_load_n(&s_imp, __ATOMIC_ACQUIRE); }
+static void storeImp(uint8_t st) { __atomic_store_n(&s_imp, st, __ATOMIC_RELEASE); }
 static gpximport::Prepared s_imp_p;
 static gpximport::Result s_imp_r = gpximport::OK;
 static char s_imp_path[64];
 
 static void importRead() {
   s_imp_r = gpximport::prepare(s_imp_path, strrchr(s_imp_path, '/') + 1, 0, s_imp_p);
-  s_imp = IMP_READ;
+  storeImp(IMP_READ);
 }
 #ifdef ESP32
 static void importTask(void*) { importRead(); vTaskDelete(nullptr); }
@@ -207,16 +209,17 @@ void UITask::routeGpxPopup() {
 
 void UITask::routeImport(int idx) {
   using namespace routemap;
+  if (kidBlock()) return;
   if (idx < 0 || idx >= s_gpx_n) return;
-  if (s_imp != IMP_IDLE) { showToast(TR("Already importing one")); return; }
+  if (loadImp() != IMP_IDLE) { showToast(TR("Already importing one")); return; }
   if (PlannedRoutes::freeSlot() < 0) { showToast(gpximport::message(gpximport::NO_SLOT), 3000); return; }
   snprintf(s_imp_path, sizeof(s_imp_path), "%s", s_gpx[idx]);
-  s_imp = IMP_READING;
+  storeImp(IMP_READING);
   showToast(TR("Importing..."), 2000);
 #ifdef ESP32
   // Idle priority on core 0, as the firmware update (OtaScreen.h).
   if (xTaskCreatePinnedToCore(importTask, "gpximport", 8192, nullptr, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
-    s_imp = IMP_IDLE;
+    storeImp(IMP_IDLE);
     showToast(gpximport::message(gpximport::NO_MEMORY), 3000);
   }
 #else
@@ -228,8 +231,9 @@ void UITask::routeImport(int idx) {
 // flash write, kept here so the routes aren't written from two tasks).
 void UITask::routeImportTick() {
   using namespace routemap;
-  if (s_imp != IMP_READ) return;
-  s_imp = IMP_IDLE;
+  if (loadImp() != IMP_READ) return;
+  storeImp(IMP_IDLE);
+  if (kidModeActive()) { s_imp_p.release(); return; }
   if (s_imp_r != gpximport::OK) { showToast(gpximport::message(s_imp_r), 3000); return; }
   const int kept = s_imp_p.count;
   const float dev = s_imp_p.dev_m;
@@ -243,6 +247,7 @@ void UITask::routeImportTick() {
 }
 
 void UITask::routeAction(uint8_t act) {
+  if (act != routemap::RT_LIST && kidBlock()) return;
   RouteGuide& g = _core->guide;
   switch (act) {
     case routemap::RT_LIST:
@@ -317,6 +322,7 @@ static void mapObjsForget() {
   navmap::s_dial = nullptr;
   navmap::s_st_del_lbl = nullptr;
   navmap::s_tools_list = nullptr;
+  navmap::s_targets_list = nullptr;
   routemap::s_line = nullptr;
   routemap::s_del_lbl = nullptr;
 }

@@ -250,6 +250,15 @@ public:
         }
         int sel = _action_menu.selectedIndex();
         ActionId act = (sel >= 0 && sel < _act_count) ? (ActionId)_act_map[sel] : ACT_TOGGLE;
+        if (_task->kidModeActive() && act != ACT_FILE && act != ACT_SETTINGS &&
+            act != ACT_ZOOM_IN && act != ACT_ZOOM_OUT && act != ACT_WAYPOINTS &&
+            act != ACT_ROUTES && act != ACT_ROUTE_GUIDE &&
+            act != ACT_MIN_DIST && act != ACT_UNITS && act != ACT_GRID &&
+            act != ACT_VIEW && act != ACT_MARK_AVG && act != ACT_AUTOSAVE &&
+            act != ACT_AUTOPAUSE) {
+          _task->showKidLocked();
+          return true;
+        }
         switch (act) {
           case ACT_FILE:      buildFileMenu();     return true;   // descend into submenu
           case ACT_SETTINGS:  buildSettingsMenu(); return true;
@@ -538,6 +547,7 @@ private:
 
   // Cycle a settings value. Returns true if `act` was a settings row.
   bool cycleSetting(ActionId act, int dir) {
+    if (_task->kidBlock()) return true;
     NodePrefs* p = _task->getNodePrefs();
     if (act == ACT_MIN_DIST && p) { cycleMinDelta(p, dir); _cfg_dirty = true; refreshActionLabels(); return true; }
     if (act == ACT_UNITS    && p) { cycleUnits(p, dir);    _cfg_dirty = true; refreshActionLabels(); return true; }

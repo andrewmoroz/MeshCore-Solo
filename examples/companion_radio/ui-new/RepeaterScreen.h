@@ -261,6 +261,13 @@ public:
     bool left  = keyIsPrev(c);
     bool enter = (c == KEY_ENTER);
     int item = _items[_sel];
+    const bool lr_enter   = (item == IT_REPEATER || item == IT_NETWORK || item == IT_SKIP ||
+                             item == IT_SUPPRESS || item == IT_SCOPE);
+    const bool enter_only = (item == IT_RPRESET || item == IT_RFREQ || item == IT_SCOPE_EXTRA);
+    const bool lr_only    = (item == IT_RSF || item == IT_RBW || item == IT_RCR ||
+                             item == IT_HOPS || item == IT_YIELD || item == IT_SNR);
+    if (((lr_enter && (left || right || enter)) || (enter_only && enter) || (lr_only && (left || right))) &&
+        _task->kidBlock()) return true;
 
     if (item == IT_REPEATER && (left || right || enter)) {
       rptctl::setEnabled(p, !p->client_repeat);   // radio profile, RX power save, APC follow

@@ -246,6 +246,11 @@ public:
   }
 
   bool handleInput(char c) override {
+    if (_task->kidModeActive()) {
+      if (c == KEY_CANCEL) { S().end(); _task->leaveTool(); }
+      else _task->showKidLocked();
+      return true;
+    }
     if (_login_kb) {
       auto r = kb().handleInput(c);
       if (r == KeyboardWidget::CANCELLED) {

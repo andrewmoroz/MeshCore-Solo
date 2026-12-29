@@ -55,6 +55,7 @@ public:
     }
     if (c == KEY_UP)   { _sel = (_sel > 0) ? _sel - 1 : FIELD_SLOTS - 1; return true; }
     if (c == KEY_DOWN) { _sel = (_sel < FIELD_SLOTS - 1) ? _sel + 1 : 0; return true; }
+    if (((keyIsPrev(c) || keyIsNext(c) || c == KEY_ENTER)) && _task->kidBlock()) return true;
     if (keyIsPrev(c))  { cycle(_sel, -1); return true; }
     if (keyIsNext(c))  { cycle(_sel,  1); return true; }
     if (c == KEY_ENTER)                   { cycle(_sel,  1); return true; }

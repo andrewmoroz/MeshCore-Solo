@@ -12,6 +12,7 @@
 #include "Battery.h"
 #include "BotCommands.h"
 #include "Favourites.h"   // Home's favourite slots
+#include "KidMode.h"
 #include "NameList.h"
 
 namespace settingscli {
@@ -64,6 +65,8 @@ enum XKind : uint8_t { XK_TEXT, XK_LIST, XK_PICK };
   X(XR_PRE3, SEC_RADIO_ADV, "Preset 3", XK_TEXT) X(XR_PRE4, SEC_RADIO_ADV, "Preset 4", XK_TEXT) \
   X(XT_RADIO, SEC_RPT, "Its own radio (freq,bw,sf,cr)", XK_TEXT) X(XT_SCOPES, SEC_RPT_RELAYS, "Extra scopes", XK_LIST) \
   X(XK_PIN, SEC_DISPLAY, "New screen PIN (empty: none)", XK_TEXT) \
+  X(XK_KID_CH, SEC_DISPLAY, "Kid channel", XK_PICK) \
+  X(XK_KID_MODE, SEC_DISPLAY, "Kid mode", XK_PICK) \
   X(XW_NETS, SEC_WIFI, "Saved networks", XK_LIST)     X(XW_ADD, SEC_WIFI, "Add a network (name,password)", XK_TEXT) \
   /* the frontend's (UiCoreHost::FrontKey), in its order */ \
   X(XF_BLUETOOTH, SEC_FEATURES, "Bluetooth", XK_PICK) X(XF_SOUND, SEC_FEATURES, "Sound", XK_PICK) \
@@ -104,6 +107,7 @@ static const Key KEYS[] = {
   K("contacts.expiry", contact_expiry_idx), K("contacts.fav.first", fav_sort), K("contacts.channel.order", ch_sort), K("map.flow", flow_show), K("map.view", map_view), K("dm.resend", dm_resend_count), K("messages.keep", msg_keep), K("messages.expire", msg_expire),
   K("display.brightness", display_brightness), K("display.off", auto_off_secs), K("display.wake", msg_wake),
   K("display.alert", msg_alert), K("lock", auto_lock), K("lock.clock", lock_compact),
+  KX("lock.pin", XK_PIN), KX("lock.kid.channel", XK_KID_CH), KX("lock.kid", XK_KID_MODE),
 #if I18N_HAS_LANGS || I18N_PACKS
   K("display.language", ui_lang),
 #endif
@@ -187,7 +191,7 @@ static const Key KEYS[] = {
   KX("home.fav1", XH_FAV1), KX("home.fav2", XH_FAV1 + 1), KX("home.fav3", XH_FAV1 + 2),
   KX("home.fav4", XH_FAV1 + 3), KX("home.fav5", XH_FAV1 + 4), KX("home.fav6", XH_FAV1 + 5),
   KX("radio.preset1", XR_PRE1), KX("radio.preset2", XR_PRE1 + 1), KX("radio.preset3", XR_PRE1 + 2),
-  KX("radio.preset4", XR_PRE1 + 3), KX("lock.pin", XK_PIN),
+  KX("radio.preset4", XR_PRE1 + 3),
   KX("contacts.favourite", XP_FAV),
 #ifdef PIN_BUZZER
   KX("contacts.muted", XP_MUTED), KX("contacts.always", XP_ALWAYS), KX("contacts.untilread", XP_UNTIL),
@@ -417,7 +421,11 @@ static bool xPickGet(const NodePrefs* p, uint8_t id, char* out, size_t n) {
     return true;
   }
   ChannelDetails ch;
-  const uint8_t slot = id == XL_TO ? p->loc_share_channel_idx : id == XB_CH1_CHANNEL ? p->bot_channel_idx : p->bot_ch2_idx;
+  if (id == XK_KID_CH && !chanctl::kidChannelMatches(p)) return false;
+  const uint8_t slot = id == XL_TO ? p->loc_share_channel_idx
+                     : id == XB_CH1_CHANNEL ? p->bot_channel_idx
+                     : id == XK_KID_CH ? p->kid_channel_idx
+                     : p->bot_ch2_idx;
   if (!the_mesh.getChannel(slot, ch) || !ch.name[0]) return false;
   snprintf(out, n, "%s", ch.name);
   return true;
@@ -453,7 +461,10 @@ static bool xPickSet(NodePrefs* p, uint8_t id, const char* name) {
     return true;
   }
   if (!strcasecmp(name, "none") && slot < 0) {   // a channel pick back to none, as get reads it
-    uint8_t& idx = id == XL_TO ? p->loc_share_channel_idx : id == XB_CH1_CHANNEL ? p->bot_channel_idx : p->bot_ch2_idx;
+    if (id == XK_KID_CH) { chanctl::setKidChannel(p, NodePrefs::NO_CHANNEL); return true; }
+    uint8_t& idx = id == XL_TO ? p->loc_share_channel_idx
+                 : id == XB_CH1_CHANNEL ? p->bot_channel_idx
+                 : p->bot_ch2_idx;
     if (id == XL_TO) p->loc_share_target_type = 0;
     idx = NodePrefs::NO_CHANNEL;
     return true;
@@ -465,6 +476,7 @@ static bool xPickSet(NodePrefs* p, uint8_t id, const char* name) {
     return true;
   }
   if (slot < 0) return false;
+  if (id == XK_KID_CH) { chanctl::setKidChannel(p, (uint8_t)slot); return true; }
   (id == XB_CH1_CHANNEL ? p->bot_channel_idx : p->bot_ch2_idx) = (uint8_t)slot;
   return true;
 }
@@ -645,6 +657,7 @@ static void xGet(NodePrefs* p, uint8_t id, char* reply, int n, int from = 0) {
   const XKey& x = XKEYS[id];
   if (contactList(id)) { contactListGet(p, id, from, reply, n); return; }
   if (id == XK_PIN || id == XW_ADD) { snprintf(reply, n, "> "); return; }   // a hash only / nothing kept
+  if (id == XK_KID_MODE) { snprintf(reply, n, "> %s", kidmode::active(p) ? "on" : "off"); return; }
   if (radioPreset(id)) {   // "name,freq,bw,sf,cr", empty when the slot is free
     const NodePrefs::UserRadioPreset& u = p->user_radio_presets[id - XR_PRE1];
     if (!u.name[0]) { snprintf(reply, n, "> "); return; }
@@ -682,17 +695,32 @@ static void xSet(UiCore& core, NodePrefs* p, uint8_t id, const char* v, char* re
   if (contactList(id)) {
     if (!contactListSet(p, id, v, reply, n)) return;
   } else if (id == XW_ADD) {   // "name,password": up to the first comma the network's name (its own ones "\\,")
+    if (the_mesh.cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return; }
     const char* c = namelist::end(v);
     char ssid[33];
     const int nl = namelist::plain(ssid, sizeof(ssid), v, (int)(c - v));
     if (nl <= 0 || (*c && strlen(c + 1) > 64)) { snprintf(reply, n, "Error, name,password (a name up to 32, a password up to 64)"); return; }
     s_host->addSavedWifi(ssid, *c ? c + 1 : "");
   } else if (id == XK_PIN) {   // 4-8 digits (the L2 takes up to 8), empty: none
+    if (the_mesh.cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return; }
     const size_t len = strlen(v);
     bool digits = len >= 4 && len <= 8;
     for (size_t i = 0; digits && i < len; i++) digits = v[i] >= '0' && v[i] <= '9';
     if (len && !digits) { snprintf(reply, n, "Error, 4 to 8 digits, or nothing for none"); return; }
+    const bool had_pin = screenlock::isSet(*p);
     screenlock::set(*p, v, the_mesh.getRNG());
+    if (!len || !had_pin) core.setKidMode(false);
+  } else if (id == XK_KID_MODE) {
+    if (the_mesh.cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return; }
+    const bool on = !strcasecmp(v, "on") || !strcmp(v, "1");
+    const bool off = !strcasecmp(v, "off") || !strcmp(v, "0");
+    if (!on && !off) { snprintf(reply, n, "Error, one of: on, off"); return; }
+    if (on) {
+      const kidmode::EnableErr err = core.kidCheckEnable();
+      if (err == kidmode::ENABLE_NO_PIN) { snprintf(reply, n, "Error, set Screen PIN first"); return; }
+      if (err == kidmode::ENABLE_NO_CHANNEL) { snprintf(reply, n, "Error, pick Kid channel first"); return; }
+    }
+    core.setKidMode(on);
   } else if (radioPreset(id)) {
     NodePrefs::UserRadioPreset& u = p->user_radio_presets[id - XR_PRE1];
     if (!*v || !strcasecmp(v, "none")) u.name[0] = '\0';
@@ -706,7 +734,7 @@ static void xSet(UiCore& core, NodePrefs* p, uint8_t id, const char* v, char* re
       const long sf = e && *e == ',' ? strtol(e + 1, &e, 10) : 0;
       const long cr = e && *e == ',' ? strtol(e + 1, &e, 10) : 0;
       const int nl = c ? (int)(c - v) : 0;
-      if (!c || !nl || nl >= (int)sizeof(u.name) || *e || f < 100 || f > 1100 || b <= 0 || b > 1625 || sf < 5 || sf > 12 || cr < 5 || cr > 8) {
+      if (!c || !nl || nl >= (int)sizeof(u.name) || *e || !(f >= 100 && f <= 1100) || !(b > 0 && b <= 1625) || sf < 5 || sf > 12 || cr < 5 || cr > 8) {
         snprintf(reply, n, "Error, name,freq,bw,sf,cr (869.525,250,11,5), a name up to %d", (int)sizeof(u.name) - 1);
         return;
       }
@@ -724,8 +752,9 @@ static void xSet(UiCore& core, NodePrefs* p, uint8_t id, const char* v, char* re
     else {
       char* e;
       const double la = strtod(v, &e);
-      const double lo = *e == ',' ? strtod(e + 1, &e) : 999;
-      if (*e || la < -90 || la > 90 || lo < -180 || lo > 180) { snprintf(reply, n, "Error, lat,lon in degrees or none"); return; }
+      const char* s2 = (e != v && *e == ',') ? e + 1 : nullptr;
+      const double lo = s2 ? strtod(s2, &e) : 999;
+      if (!s2 || e == s2 || *e || !(la >= -90 && la <= 90 && lo >= -180 && lo <= 180)) { snprintf(reply, n, "Error, lat,lon in degrees or none"); return; }
       p->cov_home_lat = (int32_t)(la * 1e6 + (la < 0 ? -0.5 : 0.5));
       p->cov_home_lon = (int32_t)(lo * 1e6 + (lo < 0 ? -0.5 : 0.5));
     }
@@ -737,6 +766,16 @@ static void xSet(UiCore& core, NodePrefs* p, uint8_t id, const char* v, char* re
     if ((int)strlen(v) >= cap) { snprintf(reply, n, "Error, at most %d bytes", cap - 1); return; }
     snprintf(t, cap, "%s", v);
   } else if (x.kind == XK_PICK) {
+    if (id == XF_BLUETOOTH || id == XF_WIFI) {
+      if (the_mesh.cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return; }
+    }
+    if (id == XK_KID_CH) {
+      if (the_mesh.cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return; }
+      if (kidmode::active(p) && !strcasecmp(v, "none") && channelSlot(v) < 0) {
+        snprintf(reply, n, "Error, turn Kid mode off first");
+        return;
+      }
+    }
     if (!xPickSet(p, id, v)) {
       int o = snprintf(reply, n, "Error, one of: "), i = 0;
       char nm[40];
@@ -744,7 +783,9 @@ static void xSet(UiCore& core, NodePrefs* p, uint8_t id, const char* v, char* re
       if (!i) snprintf(reply + o, n - o, "none here");
       return;
     }
+    if (id == XK_KID_CH) core.syncKidMode();
   } else {   // a list: what's named is on, the rest off ("none": all off); "+" / "-" as contactListSet
+    if (id == XW_NETS && the_mesh.cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return; }
     const ListMode mode = listMode(v);
     uint64_t on = 0;
     char nm[40];
@@ -781,6 +822,10 @@ static void xOpts(NodePrefs* p, uint8_t id, char* reply, int n) {
   const XKey& x = XKEYS[id];
   int o = snprintf(reply, n, "> %s/%s|%s|", settings::pageTitle(settings::sectionPage(x.section)),
                    settings::sectionTitle(x.section), x.label);
+  if (id == XK_KID_MODE) {
+    snprintf(reply + o, n - o, "%s|on|off", kidmode::active(p) ? "on" : "off");
+    return;
+  }
   if (x.kind == XK_TEXT) {
     int cap = alarmTime(id) ? 6 : id == XC_HOME ? 24 : id == XO_TARGET ? 56 : id == XK_PIN ? 9 : id == XT_RADIO ? 32 : radioPreset(id) ? 48 : id == XW_ADD ? 98 : 0;
     if (!cap) xText(p, id, cap);
@@ -788,7 +833,7 @@ static void xOpts(NodePrefs* p, uint8_t id, char* reply, int n) {
     return;
   }
   o += snprintf(reply + o, n - o, x.kind == XK_LIST ? "#list" : "#pick");
-  if (id == XB_ROOM || (id >= XS_DM1 && id <= XS_DM3) || homeFav(id)) o += snprintf(reply + o, n - o, "|none");   // a contact pick may be cleared
+  if (id == XB_ROOM || (id >= XS_DM1 && id <= XS_DM3) || homeFav(id) || id == XK_KID_CH) o += snprintf(reply + o, n - o, "|none");   // a pick that may be cleared
   char nm[40];
   if (contactList(id)) {
     ContactInfo c;
@@ -840,15 +885,20 @@ static bool parse(const NodePrefs& p, const settings::Setting& st, const char* v
   }
   char* end;
   double d = strtod(v, &end);
-  if (end == v || *end) return false;
+  if (end == v || *end || !isfinite(d)) return false;
   if (!st.values) {   // a list: its index
     const int n = st.size == settings::LANG_LIST ? settings::choices(p, st) : st.count;   // Language: the languages there are
-    if (d < 0 || d >= n || d != (int)d) return false;
-    index = (int)d;
+    if (d < 0 || d >= n) return false;
+    const int idx = (int)d;
+    if ((double)idx != d) return false;
+    index = idx;
     return true;
   }
   // A table: one of its stored values (one between would read back as another).
-  int32_t raw = (int32_t)(st.size == settings::FLOAT_X100 ? d * 100 + (d < 0 ? -0.5 : 0.5) : d);
+  const double scaled = st.size == settings::FLOAT_X100 ? d * 100.0 + (d < 0 ? -0.5 : 0.5) : d;
+  if (!isfinite(scaled) || scaled < -2147483648.0 || scaled > 2147483647.0) return false;
+  const int32_t raw = (int32_t)scaled;
+  if (st.size != settings::FLOAT_X100 && (double)raw != d) return false;
   for (int i = 0; i < st.count; i++) if (st.values[i] == raw) { index = settings::choiceOf(p, st, (uint8_t)i); return true; }
   return false;
 }
@@ -864,10 +914,11 @@ static bool offMenu(const NodePrefs& p, const settings::Setting& st, const char*
   if (st.offset == offsetof(NodePrefsFields, gps_interval)) hi = 86400;
   if (st.offset == offsetof(NodePrefsFields, interference_threshold)) hi = 30;   // what DataStore keeps
   const double d = strtod(v, nullptr);
+  if (!isfinite(d)) return false;
   for (const int32_t unit : { 1, 60, 3600, 1000, 100 }) {   // as it is; min, h; V in mV; a float in hundredths
     if ((unit == 100) != (st.size == settings::FLOAT_X100)) continue;
     const double r = d * unit;
-    if (r < lo || r > hi) continue;
+    if (!(r >= lo && r <= hi)) continue;
     raw = (int32_t)(r + (r < 0 ? -0.5 : 0.5));
     char buf[24];
     settings::s_raw = raw;
@@ -1073,7 +1124,7 @@ static bool chatHistory(UiCore& core, const char* cmd, char* reply, int n) {
         ChannelDetails cd;
         const char* name = the_mesh.getChannel(c->ch_idx, cd) ? cd.name : "?";
         snprintf(reply, n, "> ch|%d|%s|%d|%d|%lu", c->ch_idx, name, h.histCountForChannel(c->ch_idx),
-                 h.chUnread(c->ch_idx), (unsigned long)c->timestamp);
+                 core.visibleChannelUnread(c->ch_idx), (unsigned long)c->timestamp);
         return true;
       }
       di++;
@@ -1452,6 +1503,10 @@ static bool handleCmd(UiCore& core, const char* cmd, char* reply, int n) {
     if (!set) {
       if (value) { snprintf(reply, n, "Error, get <key> (a part only of a list)"); return true; }
       snprintf(reply, n, "> %s", settings::text(*p, st, buf, sizeof(buf), "on", "off"));
+      return true;
+    }
+    if (the_mesh.cliIsRemote() && (!strcmp(KEYS[k].key, "lock") || !strncmp(KEYS[k].key, "lock.", 5))) {
+      snprintf(reply, n, "Error, only over USB or Bluetooth");
       return true;
     }
     if (!value) { snprintf(reply, n, "Error, no value"); return true; }

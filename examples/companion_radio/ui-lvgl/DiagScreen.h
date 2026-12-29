@@ -420,6 +420,7 @@ static void noiseSweep(Sweep& sw, const NodePrefs* p) {
 
 void UITask::diagNoiseRun() {
   using namespace diagview;
+  if (kidBlock()) return;
 #ifndef SIM_PLATFORM
   if (!_prefs) return;
   auto status = [&](const char* t) {
@@ -687,11 +688,13 @@ void UITask::refreshDiag() {
 }
 
 void UITask::diagResetPopup() {
+  if (kidBlock()) return;
   confirmBody(navPopupPanel(TR("Reset counters?"), false), TR("Zeroes packet and error counts."), i18n::Join(LV_SYMBOL_REFRESH "  ", TR("Reset")),
               onDiagResetGo, 0);
 }
 
 void UITask::diagReset() {
+  if (kidBlock()) { navClosePopup(); return; }
   diag::resetCounters();
   diagview::s_hist.countersReset();
   navClosePopup();

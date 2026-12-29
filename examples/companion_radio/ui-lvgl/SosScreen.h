@@ -50,8 +50,22 @@ static void onSosSend(lv_event_t* e) { (void)e; s_ui->sosSheet(); }
 static void onSosTest(lv_event_t* e) { (void)e; s_ui->sosTest(); }
 static void onSosRow(lv_event_t* e) { s_ui->sosRow((int)(uintptr_t)lv_event_get_user_data(e)); }
 static void onSosSeg(lv_event_t* e) {
-  s_ui->sosSet((int)(uintptr_t)lv_event_get_user_data(e),
-               (int)lv_buttonmatrix_get_selected_button((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* m = (lv_obj_t*)lv_event_get_target(e);
+  const int what = (int)(uintptr_t)lv_event_get_user_data(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    uint8_t cur = 0;
+    if (p) {
+      if (what == sosview::P_COUNTDOWN) cur = p->sos_countdown_idx;
+      else if (what == sosview::P_REPEAT) cur = p->sos_repeat_idx;
+      else if (what == sosview::P_BEEP) cur = p->sos_beep_idx;
+      else if (what == sosview::P_ADVERT) cur = p->sos_advert;
+      else if (what == sosview::P_RECEIVE) cur = p->sos_receive;
+    }
+    lv_buttonmatrix_set_button_ctrl(m, cur, LV_BUTTONMATRIX_CTRL_CHECKED);
+    return;
+  }
+  s_ui->sosSet(what, (int)lv_buttonmatrix_get_selected_button(m));
 }
 static void onSosChannel(lv_event_t* e) {
   s_ui->sosChannel((int)(uintptr_t)lv_event_get_user_data(e), lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
@@ -62,6 +76,15 @@ static void onSosTextKb(lv_event_t* e) { s_ui->sosTextDone(lv_event_get_code(e) 
 // ── The view ──────────────────────────────────────────────────────────────────
 
 bool UITask::sosViewOpen() const { return sosview::s_mode != sosview::NONE; }
+
+void UITask::sosCloseIfIdle() {
+  using namespace sosview;
+  if (s_mode == SHEET || (s_mode != NONE && _core && _core->sos.idle())) sosViewClose();
+}
+
+void UITask::sosRaiseOverlay() {
+  if (sosview::s_view) lv_obj_move_foreground(sosview::s_view);
+}
 
 void UITask::sosViewClose() {
   using namespace sosview;
@@ -117,6 +140,7 @@ static void sosFootButton(lv_obj_t* v, const char* text) {
 // The sheet: what will happen, and the slide that starts it.
 void UITask::sosSheet() {
   using namespace sosview;
+  if (kidBlock()) return;
   if (!_prefs || (!_core->sos.idle() && !_core->sos.trial())) { sosOpen(); return; }
   if (!SosEngine::hasTargets(_prefs)) { showToast(TR("SOS: no targets")); return; }
   flashlightClose();
@@ -141,6 +165,7 @@ void UITask::sosSheet() {
 // A trial (SosEngine.h): no slider, as it alarms nobody.
 void UITask::sosTest() {
   using namespace sosview;
+  if (kidBlock()) return;
   if (!_prefs || !_core->sos.idle()) { sosOpen(); return; }
   if (!SosEngine::hasTargets(_prefs)) { showToast(TR("SOS: no targets")); return; }
   _core->startSos(true);
@@ -236,6 +261,7 @@ void UITask::sosOpen() {
 
 // The top button held.
 void UITask::sosButtonHeld() {
+  if (kidModeActive()) { kidBlock(); return; }
   const bool enabled = _prefs && _prefs->sos_enabled;
   if (!_core->sos.idle() && !(enabled && _core->sos.trial())) { sosOpen(); return; }   // a real one takes a trial's place
   if (!enabled || sosview::s_mode == sosview::SHEET) return;
@@ -263,6 +289,7 @@ void UITask::sosPoll() {
   using namespace sosview;
   if (!s_slider || !slidePoll(s_slider, s_drag)) return;
   if (s_mode == SHEET) {
+    if (kidBlock()) { sosViewClose(); return; }
     _core->startSos();
     s_left = 0;
     sosLive();
@@ -309,9 +336,9 @@ void UITask::onSosRunning(bool running) {
   using namespace sosview;
   if (running) {
     s_wifi_was = !_core->sos.trial() && lvport::wifiAllowed();
-    if (s_wifi_was) wifiSetAllowed(false);
+    if (s_wifi_was) wifiSetAllowed(false, false);
   } else if (s_wifi_was) {
-    wifiSetAllowed(true);
+    wifiSetAllowed(true, false);
   }
 #ifdef PIN_BUZZER
   if (_prefs) _buzzer.setVolume(running ? 4 : _prefs->buzzer_volume);   // the countdown and the beep: to be heard, not to be polite
@@ -341,18 +368,21 @@ void UITask::buildSos() {
   lv_obj_t* seg = segmented(settingRow(g, TR("Countdown"), nullptr), COUNTDOWNS, p->sos_countdown_idx, 170, 32);
   lv_obj_add_event_cb(seg, onSosSeg, LV_EVENT_VALUE_CHANGED, (void*)(uintptr_t)P_COUNTDOWN);
 
+  const bool kid = kidModeActive();
   g = group(list, TR("SENT TO"));   // where it goes, and what it says
   char val[40];
-  textfit::fmt(val, sizeof(val), TR("%d on"), SosEngine::channels(p));
+  if (kid) textfit::copy(val, sizeof(val), TR("Disabled"));
+  else textfit::fmt(val, sizeof(val), TR("%d on"), SosEngine::channels(p));
   s_ch_lbl = sosValueRow(g, TR("Channels"), nullptr, val, R_CHANNELS);
   for (int i = 0; i < NodePrefs::SOS_DM_MAX; i++) {
-    ContactInfo* c = SosEngine::hasDm(p, i)
+    ContactInfo* c = (!kid && SosEngine::hasDm(p, i))
       ? the_mesh.lookupContactByPubKey(p->sos_dm[i], NodePrefs::FAVOURITE_PREFIX_LEN) : nullptr;
     char name[12];
     textfit::fmt(name, sizeof(name), TR("Contact %d"), i + 1);
-    sosValueRow(g, name, nullptr, c ? c->name : "-", R_DM1 + i);
+    sosValueRow(g, name, nullptr, kid ? TR("Disabled") : (c ? c->name : "-"), R_DM1 + i);
   }
-  sosValueRow(g, TR("Message"), TR("After the position, which always goes"), p->sos_msg[0] ? p->sos_msg : "-", R_MSG);
+  sosValueRow(g, TR("Message"), TR("After the position, which always goes"),
+              kid ? TR("Disabled") : (p->sos_msg[0] ? p->sos_msg : "-"), R_MSG);
 
   g = group(list, TR("WHILE IT RUNS"));   // until someone answers, and after
   seg = segmented(settingRow(g, TR("Repeat"), nullptr), REPEATS, p->sos_repeat_idx, 200, 32);
@@ -361,7 +391,8 @@ void UITask::buildSos() {
   lv_obj_add_event_cb(seg, onSosSeg, LV_EVENT_VALUE_CHANGED, (void*)(uintptr_t)P_ADVERT);
   seg = segmented(settingRow(g, TR("Beep"), TR("To be found by")), BEEPS, p->sos_beep_idx, 170, 32);
   lv_obj_add_event_cb(seg, onSosSeg, LV_EVENT_VALUE_CHANGED, (void*)(uintptr_t)P_BEEP);
-  sosValueRow(g, TR("ACK word"), TR("The reply that means received"), p->sos_ack[0] ? p->sos_ack : "-", R_ACK);
+  sosValueRow(g, TR("ACK word"), TR("The reply that means received"),
+              kid ? TR("Disabled") : (p->sos_ack[0] ? p->sos_ack : "-"), R_ACK);
 
   g = group(list, TR("OTHERS' SOS"));
   seg = segmentedRow(g, TR("Receive"), TR("Known: contacts, rooms, private channels"), RECEIVES, p->sos_receive);
@@ -373,6 +404,7 @@ void UITask::buildSos() {
 
 void UITask::sosSet(int what, int val) {
   using namespace sosview;
+  if (kidBlock()) { buildSos(); return; }
   if (!_prefs) return;
   if (what == P_COUNTDOWN && val >= 0 && val < NodePrefs::SOS_COUNTDOWN_COUNT) _prefs->sos_countdown_idx = (uint8_t)val;
   else if (what == P_REPEAT && val >= 0 && val < NodePrefs::SOS_REPEAT_COUNT) _prefs->sos_repeat_idx = (uint8_t)val;
@@ -384,6 +416,7 @@ void UITask::sosSet(int what, int val) {
 
 void UITask::sosChannel(int idx, bool on) {
   using namespace sosview;
+  if (kidBlock()) { navClosePopup(); return; }
   if (!_prefs || idx < 0 || idx >= MAX_GROUP_CHANNELS) return;
   if (on) _prefs->sos_ch_mask |= 1ULL << idx;
   else    _prefs->sos_ch_mask &= ~(1ULL << idx);
@@ -395,6 +428,7 @@ void UITask::sosChannel(int idx, bool on) {
 
 void UITask::sosRow(int row) {
   using namespace sosview;
+  if (kidBlock()) return;
   NodePrefs* p = _prefs;
   if (!p) return;
   s_edit = row;
@@ -429,6 +463,7 @@ void UITask::sosRow(int row) {
 
 void UITask::sosContact(int idx) {
   using namespace sosview;
+  if (kidBlock()) { navClosePopup(); return; }
   if (!_prefs || s_edit < R_DM1 || s_edit > R_DM3 || idx >= devview::PICK_MAX) return;
   uint8_t* slot = _prefs->sos_dm[s_edit - R_DM1];
   if (idx < 0) memset(slot, 0, NodePrefs::FAVOURITE_PREFIX_LEN);
@@ -440,6 +475,7 @@ void UITask::sosContact(int idx) {
 
 void UITask::sosTextDone(bool ok) {
   using namespace sosview;
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (ok && _nav_ta && _prefs && (s_edit == R_ACK || s_edit == R_MSG)) {
     if (s_edit == R_ACK) textfit::copy(_prefs->sos_ack, sizeof(_prefs->sos_ack), lv_textarea_get_text(_nav_ta));
     else                 textfit::copy(_prefs->sos_msg, sizeof(_prefs->sos_msg), lv_textarea_get_text(_nav_ta));

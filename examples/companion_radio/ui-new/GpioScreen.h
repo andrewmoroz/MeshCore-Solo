@@ -140,6 +140,7 @@ public:
     if (c == KEY_DOWN) { _sel = (_sel < _item_count - 1) ? _sel + 1 : 0; return true; }
     if (!_prefs) return false;
     if (c == KEY_ENTER || keyIsNext(c) || keyIsPrev(c)) {
+      if (_task->kidBlock()) return true;
       const Row& it = _items[_sel];
       if (it.kind == ROW_MODE) cycleMode(it.pin);
       else                     toggleState(it.pin);

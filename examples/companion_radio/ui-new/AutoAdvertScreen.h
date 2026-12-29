@@ -54,6 +54,7 @@ public:
     bool right = keyIsNext(c) || c == KEY_ENTER;
     bool left  = keyIsPrev(c);
     if (right || left) {
+      if (_task->kidBlock()) return true;
       int idx = currentIdx();
       idx = right ? (idx + 1) % OPT_COUNT : (idx + OPT_COUNT - 1) % OPT_COUNT;
       _prefs->advert_auto_interval_sec = OPTS[idx];

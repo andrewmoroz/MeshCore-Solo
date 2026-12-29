@@ -44,8 +44,38 @@ after power-up.
 The PIN is stored as a salted hash, never as the PIN itself.
 
 > [!NOTE]
-> **Wio Tracker L2:** **Settings › Display › Screen PIN**, digits only. With a PIN, the lock card comes up every time the screen wakes, and
-> the SD card isn't offered as a USB drive until it's unlocked.
+> **Wio Tracker L2:** **Settings › Display › Screen PIN**, digits only (press OK
+> to submit 4 to 7 digits; 8 digits submit automatically). With a PIN, the lock
+> card comes up every time the screen wakes (in Kid mode, only when **Lock
+> screen** is on), and the SD card isn't offered as a USB drive while locked or
+> in Kid mode.
+
+## Kid mode
+
+**Settings > Display > Kid mode** keeps all menus and settings visible as
+read-only while locking messaging to one channel chosen in **Kid channel**.
+
+- Pick a channel in **Kid channel** and turn **Kid mode** on. If no PIN is set
+  yet, the device prompts for one first.
+- While active, all other channels, direct messages, and room servers are
+  disabled on the device (blocked from opening, sending, receiving, bot
+  replies, SOS/live-share alerts, and unread counts; the paired phone app and
+  USB console can still connect and administer the device).
+- If the chosen channel is later removed or replaced with a different secret,
+  Kid mode fails closed and blocks all channels until unlocked with the PIN
+  and reassigned.
+- Pocket lock still wakes without the PIN so the user can text on the allowed
+  channel; turning Kid mode off requires the PIN (5 tries, then a 30-second
+  pause).
+- In the configurator or console (**Display & power > DISPLAY**), set
+  `lock.pin`, pick `lock.kid.channel`, then turn `lock.kid` on (local USB or
+  Bluetooth only, refused over remote LoRa CLI; while Kid mode is active,
+  remote LoRa CLI is restricted to a minimal read-only diagnostic allowlist).
+  Clearing `lock.pin` turns Kid mode off, `lock.kid.channel` cannot be cleared
+  to `none` while Kid mode is on, and Solo backups (`tools/solo` and on-device
+  SD backup) omit `lock.kid` (like `lock.pin`) while preserving
+  `lock.kid.channel` on Kid-off restores and leaving active Kid mode state
+  untouched.
 
 ## Magnetic cover
 

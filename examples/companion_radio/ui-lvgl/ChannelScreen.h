@@ -37,8 +37,20 @@ static void clearForm() {
 
 static void onChanAction(lv_event_t* e) { s_ui->channelAction((uint8_t)(uintptr_t)lv_event_get_user_data(e)); }
 static void onChanDropdown(lv_event_t* e) {
-  s_ui->channelSet((uint8_t)(uintptr_t)lv_event_get_user_data(e),
-                   choiceSelected((lv_obj_t*)lv_event_get_target(e)));
+  const uint8_t which = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    int cur = 0;
+    if (p && chanctl::exists(chanview::s_idx)) {
+      if (which == chanview::C_NOTIF) cur = chanctl::notif(p, chanview::s_idx);
+      else if (which == chanview::C_MELODY) cur = chanctl::melody(p, chanview::s_idx);
+      else if (which == chanview::C_SCOPE) cur = chanctl::scope(p, chanview::s_idx);
+    }
+    choiceSetSelected(dd, cur);
+    return;
+  }
+  s_ui->channelSet(which, choiceSelected(dd));
 }
 static void onChanRowHold(lv_event_t* e) {
   intptr_t i = vlist::arg(e);
@@ -67,6 +79,7 @@ static void onChanKb(lv_event_t* e) {
 void UITask::channelMenu(int idx) {
   using namespace chanview;
   if (idx < 0) idx = _thread_channel;
+  if (kidModeActive() && !_core->kidChannelAllowed(idx)) { kidBlock(); return; }
   ChannelDetails ch;
   if (!chanctl::exists(idx) || !the_mesh.getChannel(idx, ch)) return;
   s_idx = idx;
@@ -108,6 +121,7 @@ void UITask::channelMenu(int idx) {
 
 void UITask::channelSet(uint8_t which, int v) {
   using namespace chanview;
+  if (kidBlock()) return;
   if (!chanctl::exists(s_idx) || !_prefs) return;
   if (which == C_NOTIF) chanctl::setNotif(_prefs, s_idx, (uint8_t)v);
   else if (which == C_SCOPE) the_mesh.setChannelScope(s_idx, chanctl::scopeFromRow(v));
@@ -131,6 +145,7 @@ void UITask::channelAction(uint8_t act) {
   using namespace chanview;
   int idx = s_idx;
   if (!chanctl::exists(idx)) { navClosePopup(); return; }
+  if (act != A_READ && kidBlock()) return;
   switch (act) {
     case A_FAV: {
       bool on = !chanctl::favourite(_prefs, idx);
@@ -175,10 +190,16 @@ static lv_obj_t* chanField(lv_obj_t* parent, const char* placeholder) {
 }
 
 void UITask::showChannelEdit(int idx) {
+  if (kidBlock()) return;
   _screen = SCR_CHANNEL_EDIT;
   chanview::s_idx = chanctl::exists(idx) ? idx : -1;
   chanview::s_hex = false;
   buildChannelEdit();
+}
+
+void UITask::chanDetach() {
+  if (chanview::s_secret) lv_textarea_set_text(chanview::s_secret, "");
+  chanview::clearForm();
 }
 
 void UITask::buildChannelEdit() {
@@ -290,6 +311,7 @@ void UITask::channelEditKbHide() {
 
 void UITask::channelEditSave() {
   using namespace chanview;
+  if (kidBlock()) return;
   if (!s_name) return;
   const char* name = lv_textarea_get_text(s_name);
   const char* secret = lv_textarea_get_text(s_secret);

@@ -1,4 +1,5 @@
 #pragma once
+#include "KidMode.h"
 // Remote admin of a repeater / room server you have admin rights on -- the
 // on-device equivalent of the app's "repeater admin" (docs/cli_commands.md).
 // Shared by ui-new's Tools > Admin and ui-lvgl's Admin screen: the frontends
@@ -204,18 +205,28 @@ public:
   // into, else a silent login with its saved password, else NEED_PASSWORD.
   void start(const ContactInfo& ci) {
     end();
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) { _state = IDLE; _outcome = NONE; return; }
     _target = ci;
     _outcome = NONE;
     if (_ok && memcmp(_ok_prefix, ci.id.pub_key, 4) == 0) { _state = READY; return; }
     char pw[sizeof(_pw)];
-    if (the_mesh.getRoomPassword(ci.id.pub_key, pw, sizeof(pw))) login(pw);
-    else _state = NEED_PASSWORD;
+    if (the_mesh.getRoomPassword(ci.id.pub_key, pw, sizeof(pw))) {
+      login(pw);
+      memset(pw, 0, sizeof(pw));
+    } else _state = NEED_PASSWORD;
   }
 
   bool login(const char* password) {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) {
+      memset(_pw, 0, sizeof(_pw));
+      _state = IDLE;
+      _outcome = LOGIN_FAILED;
+      return false;
+    }
     snprintf(_pw, sizeof(_pw), "%s", password ? password : "");
     uint32_t est = 0;
     if (!the_mesh.sendRoomLogin(_target, _pw, est)) {
+      memset(_pw, 0, sizeof(_pw));
       _state = IDLE;
       _outcome = LOGIN_FAILED;
       return false;
@@ -229,9 +240,27 @@ public:
   // so a late answer isn't taken as some other screen's login.
   void end() {
     if (_state == LOGGING_IN) the_mesh.cancelUiPendingLogin(_target.id.pub_key);
+    memset(_pw, 0, sizeof(_pw));
     _state = IDLE;
     _purpose = P_PLAIN;
     _field = nullptr;
+  }
+
+  // End and also drop any keep-alive connection tracked by BaseChatMesh (Kid mode).
+  void disconnect() {
+    the_mesh.cancelUiPendingAdminReply();
+    if (_state != IDLE) the_mesh.stopUiConnection(_target.id.pub_key);
+    if (_ok) {
+      ContactInfo* c = the_mesh.lookupContactByPubKey(_ok_prefix, 4);
+      if (c) the_mesh.stopUiConnection(c->id.pub_key);
+      _ok = false;
+    }
+    end();
+    memset(_cmd, 0, sizeof(_cmd));
+    memset(_text, 0, sizeof(_text));
+    memset(_last_custom, 0, sizeof(_last_custom));
+    memset(_reply, 0, sizeof(_reply));
+    _outcome = NONE;
   }
 
   // Give up the current wait: a login ends the session, a text fetch still
@@ -269,10 +298,13 @@ public:
     // Never a cut command: the editors stop at textRoom(), so this only
     // refuses what got past them.
     if (snprintf(cmd, sizeof(cmd), "%s %s", _field->set_prefix, text) >= (int)sizeof(cmd)) {
+      memset(cmd, 0, sizeof(cmd));
       _outcome = SEND_FAILED;
       return false;
     }
-    return send(cmd, P_PLAIN);
+    const bool ok = send(cmd, P_PLAIN);
+    memset(cmd, 0, sizeof(cmd));
+    return ok;
   }
 
   // Bytes the text edited for the field run() opened may take: a whole
@@ -323,6 +355,7 @@ public:
       _state = IDLE;
       _outcome = LOGIN_FAILED;
     }
+    memset(_pw, 0, sizeof(_pw));
     return true;
   }
 
@@ -359,6 +392,7 @@ public:
       textfit::copy(pw, sizeof(pw), text + sizeof(PW_ECHO) - 1);
       admin::trimRight(pw);
       the_mesh.saveRoomPassword(_target.id.pub_key, pw);
+      memset(pw, 0, sizeof(pw));
     }
     textfit::copy(_reply, sizeof(_reply), text);
     _outcome = REPLY;
@@ -371,6 +405,7 @@ public:
       the_mesh.cancelUiPendingLogin(_target.id.pub_key);   // a late answer mustn't land elsewhere
       // No answer says nothing about the password (out of range, busy mesh):
       // keep a saved one, as RoomSessions does. Only a rejection forgets it.
+      memset(_pw, 0, sizeof(_pw));
       _state = IDLE;
       _outcome = LOGIN_TIMEOUT;
       return;
@@ -390,6 +425,15 @@ public:
   bool fetching() const { return _state == WAITING && _purpose != P_PLAIN; }
   const ContactInfo& target() const { return _target; }
   const admin::Field* currentField() const { return _field; }
+#ifdef SIM_PLATFORM
+  void simSetFieldForTest(const admin::Field* f) { _field = f; }
+  bool simSecretsZero() const {
+    for (char c : _pw) if (c) return false;
+    for (char c : _cmd) if (c) return false;
+    for (char c : _reply) if (c) return false;
+    return true;
+  }
+#endif
   const char* reply() const { return _reply; }
   const char* text() const { return _text; }
 
@@ -402,9 +446,12 @@ private:
   enum Purpose : uint8_t { P_PLAIN, P_VALUE, P_TEXT };
 
   bool send(const char* cmd, uint8_t purpose) {
-    if (snprintf(_cmd, sizeof(_cmd), "%s", cmd) >= (int)sizeof(_cmd)) { _outcome = SEND_FAILED; return false; }
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) { _outcome = SEND_FAILED; return false; }
+    if (snprintf(_cmd, sizeof(_cmd), "%s", cmd) >= (int)sizeof(_cmd)) { memset(_cmd, 0, sizeof(_cmd)); _outcome = SEND_FAILED; return false; }
     uint32_t est = 0;
-    if (!the_mesh.sendAdminCommand(_target, _cmd, est)) { _outcome = SEND_FAILED; return false; }
+    const bool ok = the_mesh.sendAdminCommand(_target, _cmd, est);
+    memset(_cmd, 0, sizeof(_cmd));
+    if (!ok) { _outcome = SEND_FAILED; return false; }
     _state = WAITING;
     _purpose = purpose;
     _deadline_ms = millis() + est + 4000;   // margin for a slow multi-hop reply

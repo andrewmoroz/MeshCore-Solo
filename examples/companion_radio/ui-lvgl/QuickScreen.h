@@ -49,11 +49,16 @@ static void onAdvertGo(lv_event_t* e)     { s_ui->advertSend((uintptr_t)lv_event
 static void bluetoothHint(char* sub, size_t n) {
   if (!s_ui->isBluetoothEnabled()) textfit::copy(sub, n, TR("Off"));
   else if (s_ui->hasConnection()) textfit::copy(sub, n, TR("App connected"));
-  else if (the_mesh.getBLEPin()) textfit::fmt(sub, n, TR("PIN %06lu"), (unsigned long)the_mesh.getBLEPin());
+  else if (!s_ui->kidModeActive() && the_mesh.getBLEPin()) textfit::fmt(sub, n, TR("PIN %06lu"), (unsigned long)the_mesh.getBLEPin());
   else textfit::copy(sub, n, TR("Waiting for the app"));
 }
 static void onBtSwitch(lv_event_t* e) {
   lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    if (s_ui->isBluetoothEnabled()) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
   s_ui->setBluetooth(lv_obj_has_state(sw, LV_STATE_CHECKED));
   char sub[48];
   bluetoothHint(sub, sizeof(sub));
@@ -131,6 +136,7 @@ void UITask::buildQuickMsgs() {
 // above 124 px of keys); the field's placeholder says which slot it is.
 void UITask::quickEdit(int slot) {
   using namespace qview;
+  if (kidBlock()) return;
   if (!_prefs || slot < 0 || slot >= msgtext::QUICK_COUNT) return;
   collect();
   s_edit = slot;
@@ -154,6 +160,7 @@ void UITask::quickEditInsert(int ph) {
 
 void UITask::quickEditDone(bool ok) {
   using namespace qview;
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (ok && _nav_ta && _prefs && s_edit >= 0) {
     msgtext::setQuick(_prefs, s_edit, lv_textarea_get_text(_nav_ta));
     prefsSave();
@@ -174,6 +181,7 @@ void UITask::quickEditDone(bool ok) {
 
 void UITask::advertPopup() {
   using namespace qview;
+  if (kidBlock()) return;
   lv_obj_t* panel = navPopupPanel(TR("Advert"), true);
   lv_obj_t* list = lv_obj_create(panel);
   styleSurface(list, theme::BG);
@@ -188,6 +196,7 @@ void UITask::advertPopup() {
 }
 
 void UITask::advertSend(bool flood) {
+  if (kidBlock()) return;
   navClosePopup();
   bool ok = flood ? the_mesh.advertFlood() : the_mesh.advert();
   if (ok) notify(UIEventType::ack);
@@ -211,6 +220,10 @@ static void bluetoothRow(lv_obj_t* body) {
 }
 
 void UITask::setBluetooth(bool on) {
+  if (kidBlock()) {
+    if (quickPanelOpen()) quickPanelRefresh();
+    return;
+  }
   if (on) enableBluetooth(); else disableBluetooth();
   if (!on) showToast(TR("Bluetooth off - USB still works"), 1500);
   refreshStatusBar();

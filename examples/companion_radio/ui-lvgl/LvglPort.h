@@ -16,6 +16,7 @@ extern uint32_t g_loop_idle_us;   // main.cpp: tools/hwtest.py's "loops", the ti
 #if defined(SEEED_WIO_TRACKER_L2)
   #include <SD_MMC.h>
   #include <WiFi.h>
+  #include <esp_wifi.h>
   #include <HTTPClient.h>
   #include <WiFiClientSecure.h>
   #include <Preferences.h>
@@ -163,6 +164,7 @@ static bool loadWifi(char* ssid, size_t ssid_n, char* pass, size_t pass_n) {
   snprintf(pass, pass_n, "%s", w ? w->pass : "");
   return w != nullptr;
 }
+static void netOnSavedChanged();
 // Adds a network or changes its password; either way it moves to the top.
 // A ninth one pushes out the oldest.
 static void saveWifi(const char* ssid, const char* pass) {
@@ -174,26 +176,40 @@ static void saveWifi(const char* ssid, const char* pass) {
   snprintf(s_nets[0].pass, sizeof(s_nets[0].pass), "%s", pass);
   s_net_count = n;
   wifiStoreWrite();
+  netOnSavedChanged();
 }
 // The list as it is now, and back to it: a network tried and turned down
 // takes nothing with it, not the password it had nor the one it pushed out.
 static PSRAM_BSS WifiNet s_nets_kept[WIFI_SAVED_MAX];
 static int s_nets_kept_n = 0;
+static bool s_nets_kept_valid = false;
 static void wifiKeep() {
   s_nets_kept_n = wifiSavedCount();
   memcpy(s_nets_kept, s_nets, sizeof(s_nets));
+  s_nets_kept_valid = true;
+}
+static void wifiClearKept() {
+  memset(s_nets_kept, 0, sizeof(s_nets_kept));
+  s_nets_kept_n = 0;
+  s_nets_kept_valid = false;
 }
 static void wifiPutBack() {
+  if (!s_nets_kept_valid) return;
   memcpy(s_nets, s_nets_kept, sizeof(s_nets));
   s_net_count = s_nets_kept_n;
+  wifiClearKept();
   wifiStoreWrite();
+  netOnSavedChanged();
 }
 static void forgetWifi(int i) {
   int n = wifiSavedCount();
   if (i < 0 || i >= n) return;
   memmove(&s_nets[i], &s_nets[i + 1], (n - 1 - i) * sizeof(WifiNet));
+  memset(&s_nets[n - 1], 0, sizeof(s_nets[0]));
   s_net_count = n - 1;
+  wifiClearKept();
   wifiStoreWrite();
+  netOnSavedChanged();
 }
 
 // Network for map downloads: state of the link, and one HTTP GET at a time.
@@ -824,38 +840,127 @@ static bool flashInfo(uint64_t& total, uint64_t& used) {
 // network is joined when none of them shows up -- a hidden one, say -- and
 // straight away when it's the only one.
 static bool s_net_scanning = false;
+static bool s_ui_scanning = false;
+static bool s_net_failed = false;            // in-flight netBegin() lost its saved fallback network
 static volatile bool s_net_ending = false;   // netEnd() asked for, waiting for the connections to close
 static char s_fb_ssid[33], s_fb_pass[65];
+static char s_net_ssid[33];                  // SSID currently joining/joined via WiFi.begin()
 static void ntpAskDhcp();
-static void netBegin(const char* ssid, const char* pass) {
-  crashlog::note("wifi on");
+
+// Tasks with a connection of their own (the tile fetch, an update, a coverage
+// upload), counted from before it opens until it's closed. Received data still
+// waiting in a socket belongs to the WiFi interface: switched off under an
+// open connection, that data is freed through an interface that's gone -- a
+// crash at the connection's next read or close. So the network is left at
+// once, and the radio goes off when the last connection has closed (netTick()).
+static volatile int s_net_users = 0;
+static void netHold()  { __atomic_add_fetch(&s_net_users, 1, __ATOMIC_SEQ_CST); }
+static void netLetGo() { __atomic_sub_fetch(&s_net_users, 1, __ATOMIC_SEQ_CST); loopnap::wake(); }
+static bool fetchActive();
+
+// Stop any in-flight async WiFi scan in the ESP-IDF driver before freeing
+// Arduino's cached scan state (WiFi.scanDelete() alone only clears status bits
+// and leaves the hardware scan running, causing ESP_ERR_WIFI_STATE on connect
+// or WIFI_SCAN_FAILED on a subsequent scan).
+static void netCancelScan() {
+  memset(s_fb_ssid, 0, sizeof(s_fb_ssid));
+  memset(s_fb_pass, 0, sizeof(s_fb_pass));
+  if (!s_net_scanning && !s_ui_scanning) return;
+  s_net_scanning = false;
+  s_ui_scanning = false;
+  esp_wifi_scan_stop();
+  WiFi.scanDelete();
+}
+// Keep any pending netBegin() scan fallback aligned with s_nets after a
+// saveWifi()/forgetWifi()/wifiPutBack(): refresh updated passwords, scrub
+// removed networks immediately, and fail-stop the scan if no networks remain.
+static void netOnSavedChanged() {
+  if (s_fb_ssid[0]) {
+    int k = wifiFind(s_fb_ssid);
+    if (k >= 0) {
+      memset(s_fb_pass, 0, sizeof(s_fb_pass));
+      snprintf(s_fb_pass, sizeof(s_fb_pass), "%s", s_nets[k].pass);
+    } else if (wifiSavedCount() > 0) {
+      memset(s_fb_ssid, 0, sizeof(s_fb_ssid));
+      memset(s_fb_pass, 0, sizeof(s_fb_pass));
+      snprintf(s_fb_ssid, sizeof(s_fb_ssid), "%s", s_nets[0].ssid);
+      snprintf(s_fb_pass, sizeof(s_fb_pass), "%s", s_nets[0].pass);
+    } else {
+      memset(s_fb_ssid, 0, sizeof(s_fb_ssid));
+      memset(s_fb_pass, 0, sizeof(s_fb_pass));
+    }
+  }
+  if (s_net_scanning && wifiSavedCount() == 0) {
+    netCancelScan();
+    s_net_failed = true;
+  }
+}
+// Bring STA to a clean idle state before a fresh scan or join: cancel any
+// async scan, abort any in-flight connect attempt, and reset stale Arduino STA
+// status (cycling WIFI_OFF only when no worker holds or is starting a socket).
+static void netPrepareSta() {
+  netCancelScan();
+  s_net_failed = false;
+  memset(s_net_ssid, 0, sizeof(s_net_ssid));
+  if (WiFi.getMode() != WIFI_OFF) {
+    if (__atomic_load_n(&s_net_users, __ATOMIC_SEQ_CST) == 0 && !fetchActive()) {
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+    } else {
+      WiFi.disconnect(false, false, 100);
+    }
+  }
   s_net_ending = false;
   dmaForWifi();
   WiFi.mode(WIFI_STA);
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  WiFi.STA._setStatus(WL_DISCONNECTED);
+#endif
+}
+static void netBegin(const char* ssid, const char* pass) {
+  crashlog::note("wifi on");
+  netPrepareSta();
   ntpAskDhcp();
+  if (wifiSavedCount() <= 1) {
+    snprintf(s_net_ssid, sizeof(s_net_ssid), "%s", ssid ? ssid : "");
+    WiFi.begin(ssid, pass);
+    return;
+  }
   snprintf(s_fb_ssid, sizeof(s_fb_ssid), "%s", ssid);
   snprintf(s_fb_pass, sizeof(s_fb_pass), "%s", pass);
-  if (wifiSavedCount() <= 1) { WiFi.begin(ssid, pass); return; }
   s_net_scanning = WiFi.scanNetworks(true /* async */) == WIFI_SCAN_RUNNING;
-  if (!s_net_scanning) WiFi.begin(ssid, pass);
+  if (!s_net_scanning) {
+    snprintf(s_net_ssid, sizeof(s_net_ssid), "%s", s_fb_ssid);
+    WiFi.begin(s_fb_ssid, s_fb_pass);
+    memset(s_fb_ssid, 0, sizeof(s_fb_ssid));
+    memset(s_fb_pass, 0, sizeof(s_fb_pass));
+  }
 }
 // Just this network, no scan (Settings > WiFi checking a password it saved).
 static void netJoin(const char* ssid, const char* pass) {
-  s_net_scanning = false;
-  s_net_ending = false;
-  dmaForWifi();
-  WiFi.mode(WIFI_STA);
+  netPrepareSta();
   ntpAskDhcp();
+  snprintf(s_net_ssid, sizeof(s_net_ssid), "%s", ssid ? ssid : "");
   WiFi.begin(ssid, pass);
+}
+static bool netUsingSsid(const char* ssid) {
+  if (!ssid || !ssid[0] || s_net_ending) return false;
+  if (WiFi.getMode() == WIFI_OFF && !s_net_scanning) return false;
+  if (s_net_ssid[0] && strcmp(s_net_ssid, ssid) == 0) return true;
+  if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid) return true;
+  return false;
 }
 // After NET_FAILED / a timeout: true when the network wasn't there at all
 // (else it answered and turned us away: the password, most likely).
 static bool netNotFound() { return WiFi.status() == WL_NO_SSID_AVAIL; }
 static int netState() {
+  if (s_net_ending) return NET_OFF;
+  if (s_net_failed) return NET_FAILED;
   if (s_net_scanning) {
     int n = WiFi.scanComplete();
     if (n == WIFI_SCAN_RUNNING) return NET_CONNECTING;
     s_net_scanning = false;
+    if (n < 0) esp_wifi_scan_stop();
     const WifiNet* best = nullptr;
     int best_rssi = -1000;
     for (int i = 0; i < n; i++) {
@@ -863,8 +968,20 @@ static int netState() {
       if (k >= 0 && WiFi.RSSI(i) > best_rssi) { best = &s_nets[k]; best_rssi = WiFi.RSSI(i); }
     }
     WiFi.scanDelete();
-    if (best) WiFi.begin(best->ssid, best->pass);
-    else WiFi.begin(s_fb_ssid, s_fb_pass);
+    if (best) {
+      snprintf(s_net_ssid, sizeof(s_net_ssid), "%s", best->ssid);
+      WiFi.begin(best->ssid, best->pass);
+    } else if (s_fb_ssid[0] && wifiFind(s_fb_ssid) >= 0) {
+      snprintf(s_net_ssid, sizeof(s_net_ssid), "%s", s_fb_ssid);
+      WiFi.begin(s_fb_ssid, s_fb_pass);
+    } else {
+      memset(s_fb_ssid, 0, sizeof(s_fb_ssid));
+      memset(s_fb_pass, 0, sizeof(s_fb_pass));
+      s_net_failed = true;
+      return NET_FAILED;
+    }
+    memset(s_fb_ssid, 0, sizeof(s_fb_ssid));
+    memset(s_fb_pass, 0, sizeof(s_fb_pass));
     return NET_CONNECTING;
   }
   switch (WiFi.status()) {
@@ -901,21 +1018,12 @@ static void ntpStart() {
 static void ntpStop() { if (esp_sntp_enabled()) esp_sntp_stop(); }
 static uint32_t ntpTake() { uint32_t t = s_ntp_secs; s_ntp_secs = 0; return t; }
 
-// Tasks with a connection of their own (the tile fetch, an update, a coverage
-// upload), counted from before it opens until it's closed. Received data still
-// waiting in a socket belongs to the WiFi interface: switched off under an
-// open connection, that data is freed through an interface that's gone -- a
-// crash at the connection's next read or close. So the network is left at
-// once, and the radio goes off when the last connection has closed (netTick()).
-static volatile int s_net_users = 0;
-static void netHold()  { __atomic_add_fetch(&s_net_users, 1, __ATOMIC_SEQ_CST); }
-static void netLetGo() { __atomic_sub_fetch(&s_net_users, 1, __ATOMIC_SEQ_CST); loopnap::wake(); }
-
 static void fetchFreeBuffer();
 static void fetchClose();
 static void netTick() {   // from the loop, asleep or not
-  if (!s_net_ending || s_net_users > 0) return;
+  if (!s_net_ending || __atomic_load_n(&s_net_users, __ATOMIC_SEQ_CST) > 0 || fetchActive()) return;
   s_net_ending = false;
+  memset(s_net_ssid, 0, sizeof(s_net_ssid));
   crashlog::note("wifi off");
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -923,10 +1031,12 @@ static void netTick() {   // from the loop, asleep or not
   dmaAfterWifi();
 }
 static void netEnd() {
-  if (s_net_scanning) { s_net_scanning = false; WiFi.scanDelete(); }
+  netCancelScan();
+  s_net_failed = false;
+  memset(s_net_ssid, 0, sizeof(s_net_ssid));
   s_net_ending = true;
   fetchClose();
-  if (s_net_users > 0) WiFi.disconnect(false, false, 100);
+  if (__atomic_load_n(&s_net_users, __ATOMIC_SEQ_CST) > 0 || fetchActive()) WiFi.disconnect(false, false, 100);
   netTick();
 }
 // The network joined (Settings > WiFi marks it), "" when not connected.
@@ -935,19 +1045,18 @@ static void netSsid(char* out, size_t n) {
 }
 // For the status bar: NET_UP once connected, else NET_OFF (radio off, a scan,
 // still connecting).
-static int netRadio() { return WiFi.getMode() != WIFI_OFF && WiFi.status() == WL_CONNECTED ? NET_UP : NET_OFF; }
+static int netRadio() { return !s_net_ending && WiFi.getMode() != WIFI_OFF && WiFi.status() == WL_CONNECTED ? NET_UP : NET_OFF; }
 // Async scan: scanStart(), then scanResults() returns -1 while running, else
 // the count, filling `names` (strongest first, as the driver reports them).
 static void scanStart() {
-  s_net_ending = false;
-  dmaForWifi();
-  WiFi.mode(WIFI_STA);
-  WiFi.scanNetworks(true /* async */);
+  netPrepareSta();
+  s_ui_scanning = WiFi.scanNetworks(true /* async */) == WIFI_SCAN_RUNNING;
 }
 static int scanResults(char names[][33], int max) {
   int n = WiFi.scanComplete();
   if (n == WIFI_SCAN_RUNNING) return -1;
-  if (n < 0) return 0;
+  s_ui_scanning = false;
+  if (n < 0) { esp_wifi_scan_stop(); WiFi.scanDelete(); return 0; }
   int k = 0;
   for (int i = 0; i < n && k < max; i++) {
     String s = WiFi.SSID(i);
@@ -971,6 +1080,10 @@ static int scanResults(char names[][33], int max) {
 // until the task watchdog reset the device.
 enum { F_IDLE, F_REQUESTED, F_BUSY, F_DONE, F_FAILED };
 static volatile int s_fstate = F_IDLE;
+static bool fetchActive() {
+  const int st = __atomic_load_n(&s_fstate, __ATOMIC_ACQUIRE);
+  return st == F_REQUESTED || st == F_BUSY;
+}
 static volatile int s_fcode = 0;
 static char     s_furl[320];
 static uint8_t* s_fbuf = nullptr;
@@ -1033,15 +1146,41 @@ static void fetchTask(void*) {
   bool held = false;   // counted in s_net_users: a connection may be open
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    if (s_fclose) {
+    if (s_fclose || s_net_ending) {
       s_fclose = false;
       tls.stop();
       plain.stop();
       if (held) { held = false; netLetGo(); }
     }
-    if (s_fstate != F_REQUESTED) continue;
+    bool run = false;
+    portENTER_CRITICAL(&s_fmux);
+    if (s_fstate == F_REQUESTED) {
+      if (s_fabandoned || s_fclose || s_net_ending) {
+        s_fabandoned = false;
+        s_fstate = F_IDLE;
+      } else {
+        s_fstate = F_BUSY;
+        run = true;
+      }
+    }
+    portEXIT_CRITICAL(&s_fmux);
+    if (!run) {
+      if (s_net_ending) loopnap::wake();
+      continue;
+    }
     if (!held) { held = true; netHold(); }
-    s_fstate = F_BUSY;
+    if (s_fclose || s_net_ending) {
+      portENTER_CRITICAL(&s_fmux);
+      s_fabandoned = false;
+      s_fstate = F_IDLE;
+      portEXIT_CRITICAL(&s_fmux);
+      s_fclose = false;
+      tls.stop();
+      plain.stop();
+      if (held) { held = false; netLetGo(); }
+      if (s_net_ending) loopnap::wake();
+      continue;
+    }
     s_flen = 0;
     s_fstart_ms = millis();
     bool https = strncmp(s_furl, "https:", 6) == 0;
@@ -1070,16 +1209,23 @@ static void fetchTask(void*) {
     }
     s_fcode = code;
     portENTER_CRITICAL(&s_fmux);   // against fetchAbandon() on the UI core: test and set as one
-    if (s_fabandoned) { s_fabandoned = false; s_fstate = F_IDLE; }   // nobody wants it any more
+    if (s_fabandoned || s_fclose || s_net_ending) { s_fabandoned = false; s_fstate = F_IDLE; }   // nobody wants it any more
     else s_fstate = code == 200 ? F_DONE : F_FAILED;
     portEXIT_CRITICAL(&s_fmux);
+    if (s_fclose || s_net_ending) {
+      s_fclose = false;
+      tls.stop();
+      plain.stop();
+      if (held) { held = false; netLetGo(); }
+      if (s_net_ending) loopnap::wake();
+    }
   }
 }
 
 // 1 = started, 0 = busy (an abandoned request is still finishing), -1 = no
 // memory for the worker task.
 static int fetchStart(const char* url) {
-  if (s_fstate != F_IDLE) return 0;
+  if (s_fstate != F_IDLE || s_net_ending) return 0;
   // The stack in PSRAM, as the tile decoder's (TileCache.h): WiFi needs the internal RAM.
   if (!s_ftask && xTaskCreatePinnedToCoreWithCaps(fetchTask, "tilefetch", 10240, nullptr, tskIDLE_PRIORITY, &s_ftask, 0,
                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
@@ -1087,7 +1233,10 @@ static int fetchStart(const char* url) {
     return -1;
   }
   snprintf(s_furl, sizeof(s_furl), "%s", url);
+  portENTER_CRITICAL(&s_fmux);
+  s_fabandoned = false;
   s_fstate = F_REQUESTED;
+  portEXIT_CRITICAL(&s_fmux);
   xTaskNotifyGive(s_ftask);
   return 1;
 }
@@ -1106,7 +1255,8 @@ static void fetchAbandon() {
   // set would otherwise stay DONE with nobody to release it (fetchStart() busy
   // for good) and leave the flag to drop the next request's answer.
   portENTER_CRITICAL(&s_fmux);
-  if (s_fstate == F_REQUESTED || s_fstate == F_BUSY) s_fabandoned = true;
+  if (s_fstate == F_REQUESTED) { s_fabandoned = false; s_fstate = F_IDLE; }
+  else if (s_fstate == F_BUSY) s_fabandoned = true;
   else if (s_fstate == F_DONE || s_fstate == F_FAILED) s_fstate = F_IDLE;
   portEXIT_CRITICAL(&s_fmux);
 }
@@ -1286,17 +1436,20 @@ static const char* resetReason() { return TRN("Power on"); }
 static bool crashSummary(char*, size_t) { return false; }
 static bool flashInfo(uint64_t& total, uint64_t& used) { total = 1536ULL << 10; used = 0; return true; }
 static bool s_net_on = false;
-static void netBegin(const char*, const char*) { s_net_on = true; }
-static void netJoin(const char*, const char*) { s_net_on = true; }
+static char s_net_ssid[33];
+static void netOnSavedChanged() {}
+static void netBegin(const char* ssid, const char*) { s_net_on = true; snprintf(s_net_ssid, sizeof(s_net_ssid), "%s", ssid ? ssid : ""); }
+static void netJoin(const char* ssid, const char*) { s_net_on = true; snprintf(s_net_ssid, sizeof(s_net_ssid), "%s", ssid ? ssid : ""); }
+static bool netUsingSsid(const char* ssid) { return s_net_on && ssid && ssid[0] && strcmp(s_net_ssid, ssid) == 0; }
 static bool netNotFound() { return false; }
-static int  netState() { return NET_UP; }
-static void netEnd() { s_net_on = false; }
+static int  netState() { return s_net_on ? NET_UP : NET_OFF; }
+static void netEnd() { s_net_on = false; memset(s_net_ssid, 0, sizeof(s_net_ssid)); }
 static void netTick() {}
 static int  netRadio() { return s_net_on ? NET_UP : NET_OFF; }
 static void ntpStart() {}   // the browser's clock is the computer's already
 static void ntpStop() {}
 static uint32_t ntpTake() { return 0; }
-static void netSsid(char* out, size_t n) { const WifiNet* w = wifiSaved(0); snprintf(out, n, "%s", s_net_on && w ? w->ssid : ""); }
+static void netSsid(char* out, size_t n) { snprintf(out, n, "%s", s_net_on ? s_net_ssid : ""); }
 static uint32_t s_scan_at = 0;
 static void scanStart() { s_scan_at = millis(); }
 static int scanResults(char names[][33], int max) {   // a pretend scan, for the UI

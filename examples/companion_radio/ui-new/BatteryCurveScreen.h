@@ -89,17 +89,20 @@ public:
     if (c == KEY_DOWN) { _sel = (_sel < ROWS - 1) ? _sel + 1 : 0; return true; }   // wraps, as the lists do
     if (!_prefs) return false;
     if (_sel >= TOP && _sel < TOP + PTS && (keyIsNext(c) || keyIsPrev(c))) {
+      if (_task->kidBlock()) return true;
       nudge(_sel - TOP, keyIsNext(c) ? 1 : -1);
       return true;
     }
 #if BATT_LEARN
     if (_sel == 2 && (c == KEY_ENTER || keyIsNext(c) || keyIsPrev(c))) {
+      if (_task->kidBlock()) return true;
       _prefs->batt_learn = !_prefs->batt_learn;
       _dirty = true;
       return true;
     }
 #endif
     if (_sel == ROWS - 1 && c == KEY_ENTER && battery::validCurve(_prefs->batt_curve_mv)) {
+      if (_task->kidBlock()) return true;
       memset(_prefs->batt_curve_mv, 0, sizeof(_prefs->batt_curve_mv));
       battlearn::markBuiltin(*_prefs);
       _dirty = true;

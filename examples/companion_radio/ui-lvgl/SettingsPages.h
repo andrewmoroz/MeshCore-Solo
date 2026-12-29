@@ -10,11 +10,27 @@ static lv_obj_t* s_kb_alt_dd = nullptr;
 
 static void onKeyboardAlphabet(lv_event_t* e) {
   (void)e;
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    uint8_t main_a = p ? p->keyboard_main_alphabet : 0;
+    uint8_t alt_a  = p ? p->keyboard_alt_alphabet : 0;
+    if (main_a >= NodePrefs::KB_ALPHABET_COUNT) main_a = 0;
+    if (alt_a >= NodePrefs::KB_ALPHABET_COUNT) alt_a = main_a;
+    if (s_kb_main_dd) choiceSetSelected(s_kb_main_dd, main_a);
+    if (s_kb_alt_dd) choiceSetSelected(s_kb_alt_dd, alt_a == main_a ? 0 : alt_a + 1);
+    return;
+  }
   s_ui->setKeyboardAlphabets(choiceSelected(s_kb_main_dd), choiceSelected(s_kb_alt_dd));
 }
 
 static void onGpsSwitch(lv_event_t* e) {
-  s_ui->setGps(lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    if (s_ui->core().gpsEnabled()) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->setGps(lv_obj_has_state(sw, LV_STATE_CHECKED));
 }
 
 // ── Schema-driven settings (ui-core/SettingsSchema.h) ─────────────────────────
@@ -22,24 +38,53 @@ static void onGpsSwitch(lv_event_t* e) {
 // Settings > Display: ui-new's Message alert as a switch -- the banner, or
 // none (Normal / Off; the L2 has no corner for Compact's envelope).
 static void onMsgBannerSwitch(lv_event_t* e) {
-  s_ui->setMsgBanner(lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (!p || p->msg_alert != NodePrefs::MSG_ALERT_OFF) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->setMsgBanner(lv_obj_has_state(sw, LV_STATE_CHECKED));
 }
 void UITask::msgBannerRow(lv_obj_t* card) {
   switchRow(card, TR("Message banner"), TR("A new message drops in from the top"), !_prefs || _prefs->msg_alert != NodePrefs::MSG_ALERT_OFF, onMsgBannerSwitch);
 }
 void UITask::setMsgBanner(bool on) {
+  if (kidBlock()) { rebuildSoon(&UITask::rebuildSchemaSettings); return; }
   if (!_prefs) return;
   _prefs->msg_alert = on ? NodePrefs::MSG_ALERT_NORMAL : NodePrefs::MSG_ALERT_OFF;
   prefsSave();
 }
 
+static uint8_t schemaDisplayValue(const NodePrefs& p, const settings::Setting& st) {
+  uint8_t v = settings::get(p, st);
+  if (st.offset == offsetof(NodePrefsFields, locator_enabled) && s_ui && !s_ui->core().locator.kidTargetAllowed()) v = 0;
+  return v;
+}
 static void onSchemaSwitch(lv_event_t* e) {
-  s_ui->setSchemaValue((int)(uintptr_t)lv_event_get_user_data(e),
-                       lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED) ? 1 : 0);
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  const int idx = (int)(uintptr_t)lv_event_get_user_data(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p && idx >= 0 && idx < settings::COUNT) {
+      if (schemaDisplayValue(*p, settings::ALL[idx])) lv_obj_add_state(sw, LV_STATE_CHECKED);
+      else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    }
+    return;
+  }
+  s_ui->setSchemaValue(idx, lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0);
 }
 static void onSchemaDropdown(lv_event_t* e) {
-  s_ui->setSchemaValue((int)(uintptr_t)lv_event_get_user_data(e),
-                       choiceSelected((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* c = (lv_obj_t*)lv_event_get_target(e);
+  const int idx = (int)(uintptr_t)lv_event_get_user_data(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p && idx >= 0 && idx < settings::COUNT)
+      choiceSetSelected(c, settings::get(*p, settings::ALL[idx]));
+    return;
+  }
+  s_ui->setSchemaValue(idx, choiceSelected(c));
 }
 static void onOpenSchemaPage(lv_event_t* e) {
   s_nav_section = -1;   // from Settings: all of a page
@@ -48,11 +93,25 @@ static void onOpenSchemaPage(lv_event_t* e) {
 static void onPruneContacts(lv_event_t* e) { (void)e; s_ui->pruneContacts(); }
 static void onOpenQuickMsgs(lv_event_t* e);
 static void onPinSetup(lv_event_t* e);   // DeviceScreen.h
+static void onKidModeSwitch(lv_event_t* e) {
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  s_ui->kidModeSwitch(sw, lv_obj_has_state(sw, LV_STATE_CHECKED));
+}
+static void onKidChannel(lv_event_t* e) { (void)e; s_ui->kidChannelPopup(); }
 static void onBattCurve(lv_event_t* e) { (void)e; s_ui->showBattCurve(); }
 static void onOpenOta(lv_event_t* e);    // OtaScreen.h
 static void bluetoothRow(lv_obj_t* body);
 static void onVolumeSlider(lv_event_t* e) {
-  s_ui->setSoundVolume((int)lv_slider_get_value((lv_obj_t*)lv_event_get_target(e)));
+  lv_event_code_t code = lv_event_get_code(e);
+  lv_obj_t* sl = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidModeActive()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    lv_slider_set_value(sl, p ? p->buzzer_volume : 0, LV_ANIM_OFF);
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) s_ui->kidBlock();
+    return;
+  }
+  if (code == LV_EVENT_RELEASED)
+    s_ui->setSoundVolume((int)lv_slider_get_value(sl));
 }
 
 
@@ -71,6 +130,7 @@ void UITask::showSchemaSettings(int page) {
 
 // Contacts > prune now: first tap shows how many, the second (within 3 s) removes them.
 void UITask::pruneContacts() {
+  if (kidBlock()) return;
   int n = the_mesh.countStaleContacts();
   if (n == 0) {
     showToast(_prefs && _prefs->contact_expiry_idx == 0 ? TR("Contact expiry is off") : TR("No inactive contacts"));
@@ -106,8 +166,19 @@ static void brightApply(lv_timer_t* t) {   // once, BRIGHT_MS after a change
 }
 static void onBrightnessSlider(lv_event_t* e) {
   lv_obj_t* sl = (lv_obj_t*)lv_event_get_target(e);
+  const lv_event_code_t code = lv_event_get_code(e);
+  if (s_ui->kidModeActive()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    uint8_t cur = p && p->display_brightness_pct ? p->display_brightness_pct
+                : (uint8_t)(p && p->display_brightness * 25 > 5 ? p->display_brightness * 25 : 5);
+    lv_slider_set_value(sl, cur, LV_ANIM_OFF);
+    if (s_bright_tmr) { lv_timer_delete(s_bright_tmr); s_bright_tmr = nullptr; }
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) s_ui->kidBlock();
+    return;
+  }
+  if (code == LV_EVENT_PRESS_LOST) return;
   s_bright_want = lv_slider_get_value(sl);
-  if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+  if (code == LV_EVENT_RELEASED) {
     if (s_bright_tmr) { lv_timer_delete(s_bright_tmr); s_bright_tmr = nullptr; }
     s_ui->setBrightnessPct((uint8_t)s_bright_want, true);
     return;
@@ -116,6 +187,10 @@ static void onBrightnessSlider(lv_event_t* e) {
 }
 
 void UITask::setBrightnessPct(uint8_t pct, bool save) {
+  if (kidBlock()) {
+    if (quickPanelOpen()) quickPanelRefresh();
+    return;
+  }
   if (!_prefs) return;
   _prefs->display_brightness_pct = pct;
   _prefs->display_brightness = (uint8_t)((pct + 12) / 25 > 4 ? 4 : (pct + 12) / 25);   // nearest level, for anything reading it
@@ -125,17 +200,26 @@ void UITask::setBrightnessPct(uint8_t pct, bool save) {
 
 // Every screen is built in the theme's colours: a new one starts afresh.
 static void onThemeChoice(lv_event_t* e) {
-  const bool light = choiceSelected((lv_obj_t*)lv_event_get_target(e)) == 1;
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) { choiceSetSelected(dd, theme::s_light ? 1 : 0); return; }
+  const bool light = choiceSelected(dd) == 1;
   if (light == theme::s_light) return;
   lvport::saveLight(light);
   restartScreen(light ? TR("Starting in the light theme.") : TR("Starting in the dark theme."));
 }
 
 static void onTapWake(lv_event_t* e) {
-  s_ui->setTapWake(lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    if (s_ui->frontValue(UiCoreHost::FK_TAP_WAKE) == 0) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->setTapWake(lv_obj_has_state(sw, LV_STATE_CHECKED));
 }
 
-void UITask::setTapWake(bool on) {
+void UITask::setTapWake(bool on, bool from_ui) {
+  if (from_ui && kidBlock()) { if (_screen == SCR_SETTINGS_NAV) rebuildSoon(&UITask::rebuildSchemaSettings); return; }
   _tap_wake = on;
   lvport::saveTapWake(on);
 }
@@ -161,8 +245,21 @@ const char* UITask::frontChoice(uint8_t k, int i) {   // the rest: SettingsCli
 int UITask::savedWifiCount() { return lvport::wifiSavedCount(); }
 const char* UITask::savedWifiName(int i) { const lvport::WifiNet* w = lvport::wifiSaved(i); return w ? w->ssid : nullptr; }
 const char* UITask::savedWifiPass(int i) { const lvport::WifiNet* w = lvport::wifiSaved(i); return w ? w->pass : nullptr; }
-void UITask::forgetSavedWifi(int i) { lvport::forgetWifi(i); }
-void UITask::addSavedWifi(const char* ssid, const char* pass) { lvport::saveWifi(ssid, pass); }
+void UITask::forgetSavedWifi(int i) {
+  char forgot[33] = "";
+  if (const lvport::WifiNet* w = lvport::wifiSaved(i)) snprintf(forgot, sizeof(forgot), "%s", w->ssid);
+  cancelWifiScanAndTest();
+  lvport::forgetWifi(i);
+  if (lvport::wifiSavedCount() == 0 || lvport::netUsingSsid(forgot)) stopAllWifiUsers();
+  syncLiveWifi();
+  if (_screen == SCR_WIFI) showWifi();
+}
+void UITask::addSavedWifi(const char* ssid, const char* pass) {
+  cancelWifiScanAndTest();
+  lvport::saveWifi(ssid, pass);
+  syncLiveWifi();
+  if (_screen == SCR_WIFI) showWifi();
+}
 
 // A new theme restarts the device, as from Settings > Display: a moment after
 // the console's "OK" has gone out -- from the loop (themeRestartTick()), not an
@@ -177,13 +274,13 @@ void UITask::themeRestartTick() {
 void UITask::setFrontValue(uint8_t k, int v) {
   switch (k) {
     case FK_BLUETOOTH: if (v == 0) enableBluetooth(); else disableBluetooth(); break;
-    case FK_SOUND:     setSoundMode(v); break;
-    case FK_TAP_WAKE:  setTapWake(v == 0); break;
+    case FK_SOUND:     setSoundMode(v, false); break;
+    case FK_TAP_WAKE:  setTapWake(v == 0, false); break;
     case FK_THEME:
       if ((v == 1) != theme::s_light) { lvport::saveLight(v == 1); _theme_restart_ms = (millis() + 300) | 1; }
       break;
-    case FK_ACCENT:    setAccent(v); break;
-    case FK_WIFI:      wifiSetAllowed(v == 0); break;
+    case FK_ACCENT:    setAccent(v, false); break;
+    case FK_WIFI:      wifiSetAllowed(v == 0, false); break;
   }
 }
 
@@ -211,7 +308,21 @@ void UITask::buildSchemaSettings() {
       switchRow(g, TR("Tap to wake"), TR("Off: only the top button wakes it"), _tap_wake, onTapWake);
       g = group(body, TR("LOCK"));
       schemaRow(g, SETTING(auto_lock));
-      listRow(g, TR("Screen PIN"), pinSet() ? TR("On  -  asked when the screen wakes") : TR("Off"), onPinSetup, NULL);
+      listRow(g, TR("Screen PIN"),
+              !pinSet() ? TR("Off")
+              : kidModeActive() ? TR("On  -  used for Kid mode")
+              : TR("On  -  asked when the screen wakes"),
+              onPinSetup, NULL);
+      switchRow(g, TR("Kid mode"), TR("Read-only settings, one channel only"), kidModeActive(), onKidModeSwitch);
+      {
+        char ch_sub[40];
+        ChannelDetails ch;
+        if (chanctl::kidChannelMatches(_prefs) && the_mesh.getChannel(_prefs->kid_channel_idx, ch))
+          textfit::copy(ch_sub, sizeof(ch_sub), ch.name);
+        else
+          textfit::copy(ch_sub, sizeof(ch_sub), TR("None"));
+        listRow(g, TR("Kid channel"), ch_sub, onKidChannel, NULL);
+      }
       g = group(body, TR("LOOK"));
       choiceRow(g, TR("Theme"), TR("Changing it restarts the device"), TR("Dark\nLight"), theme::s_light ? 1 : 0, onThemeChoice);
       accentRow(g);   // DeviceScreen.h
@@ -267,6 +378,7 @@ void UITask::ownPositionText(char* sub, size_t n) {
 }
 
 void UITask::ownPositionPopup() {
+  if (kidBlock()) return;
   if (_core->gpsEnabled()) { showToast(TR("The GPS sets your position while it's on"), 2500); return; }
   int32_t lat, lon;
   bool have = _core->fixedPosition(lat, lon);
@@ -281,6 +393,7 @@ void UITask::ownPositionPopup() {
 }
 
 void UITask::ownPositionPick(int code) {
+  if (kidBlock()) { navClosePopup(); return; }
   const WaypointModel& wp = _core->waypoints;
   if (code == OWNPOS_TYPE) {
     int32_t lat, lon;
@@ -314,6 +427,7 @@ void UITask::ownPositionPick(int code) {
 }
 
 void UITask::ownPositionDone(bool ok) {
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (ok && _nav_ta) {
     int32_t lat, lon;
     if (!geo::parseLatLon(lv_textarea_get_text(_nav_ta), lat, lon) || (!lat && !lon)) {
@@ -327,6 +441,7 @@ void UITask::ownPositionDone(bool ok) {
 }
 
 void UITask::blePinPopup() {
+  if (kidBlock()) return;
   if (!_prefs) return;
   char cur[8] = "";
   if (_prefs->ble_pin) snprintf(cur, sizeof(cur), "%06lu", (unsigned long)_prefs->ble_pin);
@@ -340,6 +455,7 @@ void UITask::blePinPopup() {
 }
 
 void UITask::blePinDone(bool ok) {
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (ok && _nav_ta) {
     const char* t = lv_textarea_get_text(_nav_ta);
     if ((t[0] && strlen(t) != 6) || !_core->setBlePin((uint32_t)strtoul(t, nullptr, 10))) {
@@ -367,6 +483,7 @@ void UITask::clockText(char* b, size_t n) {
 }
 
 void UITask::clockSetPopup() {
+  if (kidBlock()) return;
   struct tm t;
   if (!_core->localNow(t)) { memset(&t, 0, sizeof(t)); t.tm_year = 126; t.tm_mday = 1; t.tm_hour = 12; }   // unset: 2026-01-01 12:00
   int y = t.tm_year + 1900 - 2024;
@@ -400,6 +517,7 @@ void UITask::clockSetPopup() {
 }
 
 void UITask::clockSetDone(bool ok) {
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (!ok || !_prefs || !s_clk_w[0] || !_nav_overlay) { navClosePopup(); return; }
   static const uint8_t DAYS[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
   using clockview::wheelValue;
@@ -422,6 +540,7 @@ void UITask::clockSetDone(bool ok) {
 }
 
 void UITask::clockSetApply() {
+  if (kidBlock()) { navClosePopup(); return; }
   navClosePopup();
   _core->setClock(_clock_pending);
   showToast(TR("Clock set"), 1500);
@@ -429,6 +548,7 @@ void UITask::clockSetApply() {
 }
 
 void UITask::factoryResetStep(int stage) {
+  if (kidBlock()) return;
   if (stage == 1)
     confirmBody(navPopupPanel(TR("Factory reset?"), false),
                 TR("Erases contacts, channels, messages, settings and this node's keys. The SD card is left as it is."),
@@ -450,6 +570,9 @@ bool UITask::cliCommand(const char* command, char* reply, int n) {
 #if defined(SEEED_WIO_TRACKER_L2) || defined(SIM_PLATFORM)
   // The device driven from the configurator's live view (or the console):
   // "input" says how ("> touch"); a locked screen stays locked.
+  const bool is_ui_input = !strcmp(command, "input") || !strncmp(command, "touch ", 6) ||
+                           !strncmp(command, "tap ", 4) || !strncmp(command, "swipe ", 6);
+  if (is_ui_input && the_mesh.cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
   if (!strcmp(command, "input")) { snprintf(reply, n, "> touch"); return true; }
   // "touch <x> <y>": the finger there, put down or moved; "touch up": lifted.
   if (!strncmp(command, "touch ", 6)) {
@@ -480,7 +603,63 @@ bool UITask::cliCommand(const char* command, char* reply, int n) {
 #ifdef SOLO_TEST_HOOKS
   if (testCommand(command, reply, n)) return true;   // TestCommands.h
 #endif
+  const bool kid_before = kidModeActive();
+  const uint8_t kid_ch_before = _core->kidAllowedChannel();
+  const bool pin_lock_before = screenUnlockNeedsPin();
+  uint8_t pin_hash_before[NodePrefs::LOCK_HASH_LEN] = {};
+  uint8_t pin_salt_before[NodePrefs::LOCK_SALT_LEN] = {};
+  if (_prefs) {
+    memcpy(pin_hash_before, _prefs->lock_screen_password, sizeof(pin_hash_before));
+    memcpy(pin_salt_before, _prefs->lock_screen_password_salt, sizeof(pin_salt_before));
+  }
   if (!settingscli::handle(*_core, command, reply, n)) return false;
+  const bool pin_changed = _prefs &&
+      (memcmp(pin_hash_before, _prefs->lock_screen_password, sizeof(pin_hash_before)) != 0 ||
+       memcmp(pin_salt_before, _prefs->lock_screen_password_salt, sizeof(pin_salt_before)) != 0);
+  const bool sleep_needs_lock = (_prefs && _prefs->auto_lock) || screenUnlockNeedsPin();
+  if (_asleep && locked() && _locked_by_sleep && !sleep_needs_lock) {
+    unlockScreen();
+  } else if (locked() && (screenUnlockNeedsPin() != pin_lock_before || pin_changed)) {
+    rebuildLockOverlay();
+  } else if (_asleep && !locked() && sleep_needs_lock) {
+    _locked_by_sleep = true;
+    lockScreen();
+  }
+  if (pin_changed && (_pin_setup_open || _kid_pin_open)) navClosePopup();
+  if (kidModeActive() && (!kid_before || kid_ch_before != _core->kidAllowedChannel())) {
+    kidEvict(true);
+    return true;
+  }
+  if (kid_before && !kidModeActive()) {
+    if (_kid_pin_open) navClosePopup();
+    if (_screen == SCR_CHATS) { buildChats(); return true; }
+    if (_screen == SCR_HOME) { showHome(); return true; }
+    if (_screen == SCR_BOT) { buildBot(); return true; }
+    if (_screen == SCR_SOS) { buildSos(); return true; }
+    if (_screen == SCR_NODE) { buildNode(); return true; }
+    if (_screen == SCR_NEARBY) { refreshNearbyList(); return true; }
+    if (_screen == SCR_ROUTE) {
+      uint8_t key[PUB_KEY_SIZE];
+      memcpy(key, _core->route.targetKey(), PUB_KEY_SIZE);
+      if (_core->route.open(key)) buildRoute();
+      else showNearby();
+      return true;
+    }
+    if (_screen == SCR_GALLERY) { showGallery(); return true; }
+    if (_screen == SCR_MAP) {
+      mapLiveBegin();
+      if (!_asleep && !locked()) { refreshNavBar(); layoutMap(); }
+      if (navmap::s_tools_list) {
+        navmap::s_tools_y = lv_obj_get_scroll_y(navmap::s_tools_list);
+        navToolsPopup(true);
+      } else if (navmap::s_targets_list) {
+        navTargetsPopup();
+      }
+      return true;
+    }
+    if (_screen == SCR_SETTINGS) { showSettings(); return true; }
+    if (_screen == SCR_SETTINGS_NAV) { rebuildSchemaSettings(); return true; }
+  }
   // The open page shows the new value; a read ("get", "keys") changes nothing.
   if (_screen == SCR_SETTINGS_NAV && !strncmp(command, "set ", 4)) rebuildSchemaSettings();
   return true;
@@ -641,10 +820,12 @@ void UITask::schemaSection(int i) {
 void UITask::schemaRow(lv_obj_t* card, int i) {
   if (i < 0 || i >= settings::COUNT) return;
   const settings::Setting& st = settings::ALL[i];
-  uint8_t v = settings::get(*_prefs, st);
+  uint8_t v = schemaDisplayValue(*_prefs, st);
   if (st.offset == offsetof(NodePrefsFields, buzzer_volume)) {   // a five-step slider, heard on release
     lv_obj_t* sl = rowSlider(settingRow(card, settings::label(st), NULL), 0, 4, v);
+    lv_obj_add_event_cb(sl, onVolumeSlider, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(sl, onVolumeSlider, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(sl, onVolumeSlider, LV_EVENT_PRESS_LOST, NULL);
     return;
   }
   if (st.offset == offsetof(NodePrefsFields, display_brightness)) {   // a slider here instead of five steps
@@ -653,6 +834,7 @@ void UITask::schemaRow(lv_obj_t* card, int i) {
     lv_obj_t* sl = rowSlider(settingRow(card, settings::label(st), NULL), 5, 100, pct);
     lv_obj_add_event_cb(sl, onBrightnessSlider, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(sl, onBrightnessSlider, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(sl, onBrightnessSlider, LV_EVENT_PRESS_LOST, NULL);
     return;
   }
   if (!st.option) {
@@ -674,6 +856,10 @@ void UITask::schemaRow(lv_obj_t* card, int i) {
 }
 
 void UITask::setSchemaValue(int idx, int v) {
+  if (kidBlock()) {
+    if (_screen == SCR_SETTINGS_NAV) rebuildSoon(&UITask::rebuildSchemaSettings);
+    return;
+  }
   if (!_prefs || idx < 0 || idx >= settings::COUNT) return;
   const settings::Setting& st = settings::ALL[idx];
   settings::set(*_prefs, st, (uint8_t)v);
@@ -701,7 +887,61 @@ void UITask::languagePackChanged() {
   showHome();
 }
 
+void UITask::stopAllWifiUsers() {
+  _map_live_paused = false;
+  if (mapview::s_dl.active()) mapDownloadStop();
+  mapview::s_dl.liveEnd();
+  otaCancelPending();
+  coverageCancelPending();
+  wifiClockCancelPending();
+  cancelWifiScanAndTest();
+  lvport::wifiClearKept();
+  lvport::netEnd();
+}
+
+void UITask::onKidModeActivated() {
+  if (!_core || !_core->clock.isRinging()) {
+    stopMelody();
+#ifdef PIN_BUZZER
+    soundctl::clearBuzz();
+#endif
+  }
+  stopAllWifiUsers();
+  galleryClearCache();
+}
+
+void UITask::kidEvict(bool keep_settings) {
+  stopAllWifiUsers();
+  if (!lv_screen_active()) return;
+  if (s_bright_tmr) { lv_timer_delete(s_bright_tmr); s_bright_tmr = nullptr; }
+  bannerDismiss();
+  sosCloseIfIdle();
+  usbDismissPrompt();
+  navmap::s_avg.cancel();
+  navClosePopup();
+  radioCloseFreq();
+  pickerClose();
+  kb::closePopup();
+  clearSessionSecrets();
+  flashlightClose();
+  quickPanelClose(false);
+  if (areaSelecting()) areaSelectEnd();
+  if (home::s_edit) home::leave();
+  _route_pick = false;
+  _route_show = false;
+  if (keep_settings && _screen == SCR_SETTINGS_NAV) rebuildSchemaSettings();
+  else showHome();
+}
+
+void UITask::onChannelRemoved(uint8_t channel_idx) {
+  if (!kidModeActive()) return;
+  if (_core->kidAllowedChannel() != NodePrefs::NO_CHANNEL &&
+      !(_screen == SCR_THREAD && _thread_is_channel && _thread_channel == channel_idx)) return;
+  kidEvict(false);
+}
+
 void UITask::rebuildSchemaSettings() {
+  if (_screen != SCR_SETTINGS_NAV) return;
   int32_t y = _body ? lv_obj_get_scroll_y(_body) : 0;
   buildSchemaSettings();
   fillFlush();
@@ -712,15 +952,22 @@ void UITask::rebuildSchemaSettings() {
 // that come and go), once its knob has moved: rebuilt at once, the 80-130 ms
 // cut the animation short and the knob jumped. Not if the screen's gone by then.
 static lv_timer_t* s_rebuild_t = nullptr;
+void UITask::cancelRebuildSoon() {
+  if (s_rebuild_t) { lv_timer_delete(s_rebuild_t); s_rebuild_t = nullptr; }
+}
 void UITask::rebuildSoon(void (UITask::*fn)()) {
   static void (UITask::*s_fn)() = nullptr;
   static uint8_t s_scr = 0;
+  static uint8_t s_page = 0;
   s_fn = fn;
   s_scr = (uint8_t)_screen;
-  if (s_rebuild_t) lv_timer_delete(s_rebuild_t);
+  s_page = _settings_page;
+  cancelRebuildSoon();
   s_rebuild_t = lv_timer_create([](lv_timer_t*) {
     s_rebuild_t = nullptr;
-    if ((uint8_t)s_ui->_screen == s_scr && !lv_display_get_screen_prev(NULL)) (s_ui->*s_fn)();
+    if ((uint8_t)s_ui->_screen == s_scr &&
+        (s_scr != (uint8_t)SCR_SETTINGS_NAV || s_ui->_settings_page == s_page) &&
+        !s_ui->_nav_overlay && !lv_display_get_screen_prev(NULL)) (s_ui->*s_fn)();
   }, 150, nullptr);
   lv_timer_set_repeat_count(s_rebuild_t, 1);
 }
@@ -813,7 +1060,8 @@ void UITask::settingsGroup(int i) {
               onOpenSchemaPage, (void*)(uintptr_t)settings::PG_PRIVACY);
     }
     listRow(g, i18n::Join(LV_SYMBOL_SD_CARD "  ", TR("Storage")), TR("SD card, message history"), onOpenStorage, NULL);
-    if (_prefs) listRow(g, i18n::Join(UI_SYMBOL_MAP "  ", TR("Coverage map")), _prefs->cov_on ? TR("Recording for MatterMap") : TR("Off  -  help map the mesh (MatterMap)"),
+    if (_prefs) listRow(g, i18n::Join(UI_SYMBOL_MAP "  ", TR("Coverage map")),
+                        (_prefs->cov_on && !kidModeActive()) ? TR("Recording for MatterMap") : TR("Off  -  help map the mesh (MatterMap)"),
                         onOpenSchemaPage, (void*)(uintptr_t)PG_COVERAGE);
     break;
 
@@ -836,6 +1084,7 @@ void UITask::settingsGroup(int i) {
 }
 
 void UITask::setKeyboardAlphabets(int main_idx, int alt_sel) {
+  if (kidBlock()) { rebuildSoon(&UITask::rebuildSchemaSettings); return; }
   if (!_prefs) return;
   _prefs->keyboard_main_alphabet = (uint8_t)main_idx;
   _prefs->keyboard_alt_alphabet  = (uint8_t)(alt_sel == 0 ? main_idx : alt_sel - 1);

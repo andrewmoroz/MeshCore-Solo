@@ -4,6 +4,7 @@
 // definitions (as MyMeshBot.h and MyMeshCli.h).
 
 void MyMesh::sendNodeDiscoverReq() {
+  if (!kidmode::dmAllowed(&_prefs)) return;
   uint8_t data[10];
   data[0] = CTL_TYPE_NODE_DISCOVER_REQ;
   data[1] = (1 << ADV_TYPE_REPEATER) | (1 << ADV_TYPE_SENSOR) | (1 << ADV_TYPE_ROOM);
@@ -26,6 +27,7 @@ int MyMesh::getDiscoverResults(DiscoverResult dest[], int max_count) {
 // ── Ping/Trace functionality ─────────────────────────────────────────────────
 
 uint32_t MyMesh::sendTrace(const uint8_t* path, uint8_t hops, uint8_t hash_width, uint32_t* est_timeout) {
+  if (!kidmode::dmAllowed(&_prefs)) return 0;
   // A trace's hashes are 1 << flags bytes wide: 1, 2, 4 (no 3).
   if (hash_width != 1 && hash_width != 2 && hash_width != 4) return 0;
   if (hops == 0 || hops > TRACE_SNR_MAX || hops * hash_width > MAX_PATH_SIZE) return 0;
@@ -71,6 +73,7 @@ uint32_t MyMesh::sendTrace(const uint8_t* path, uint8_t hops, uint8_t hash_width
 
 // Ping: a trace over just the destination's hash (one hop, it must be heard directly).
 uint32_t MyMesh::sendPing(const uint8_t* dest_pubkey, uint8_t hash_width, uint32_t* est_timeout) {
+  if (!kidmode::dmAllowed(&_prefs)) return 0;
   if (hash_width != 1 && hash_width != 2 && hash_width != 4) return 0;
   return sendTrace(dest_pubkey, 1, hash_width, est_timeout);
 }

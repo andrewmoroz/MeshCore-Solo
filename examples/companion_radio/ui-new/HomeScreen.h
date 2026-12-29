@@ -237,9 +237,9 @@ class HomeScreen : public UIScreen {
         break;
       }
       case ToolsScreen::ACT_LIVESHARE:
-        textfit::copy(buf, n, _node_prefs && _node_prefs->loc_share_enabled ? TR("On") : TR("Off")); break;
+        textfit::copy(buf, n, _task->core().live_share.isActive() ? TR("On") : TR("Off")); break;
       case ToolsScreen::ACT_LOCATOR:
-        textfit::copy(buf, n, _node_prefs && _node_prefs->locator_enabled ? TR("On") : TR("Off")); break;
+        textfit::copy(buf, n, (_node_prefs && _node_prefs->locator_enabled && _task->core().locator.kidTargetAllowed()) ? TR("On") : TR("Off")); break;
       case ToolsScreen::ACT_REPEATER:
         textfit::copy(buf, n, _node_prefs && _node_prefs->client_repeat ? TR("On") : TR("Off")); break;
       case ToolsScreen::ACT_AUTOADVERT:
@@ -263,20 +263,30 @@ class HomeScreen : public UIScreen {
     struct Cand { bool is_ch; uint8_t ch; uint8_t prefix[4]; uint32_t ts; } c[2 * QUICK_MAX];
     if (max > QUICK_MAX) max = QUICK_MAX;
     int nc = 0;
-    for (int j = 0; j < h.dmHistCount() && nc < max; j++) {
-      const DmHistEntry& e = h.dmAtPos(h.dmHistPosNewest(j));
-      bool seen = false;
-      for (int k = 0; k < nc; k++) if (memcmp(c[k].prefix, e.prefix, 4) == 0) seen = true;
-      if (seen) continue;
-      c[nc].is_ch = false; c[nc].ch = 0; memcpy(c[nc].prefix, e.prefix, 4); c[nc].ts = e.timestamp; nc++;
+    const bool kid = _task->kidModeActive();
+    if (!kid) {
+      for (int j = 0; j < h.dmHistCount() && nc < max; j++) {
+        const DmHistEntry& e = h.dmAtPos(h.dmHistPosNewest(j));
+        bool seen = false;
+        for (int k = 0; k < nc; k++) if (memcmp(c[k].prefix, e.prefix, 4) == 0) seen = true;
+        if (seen) continue;
+        c[nc].is_ch = false; c[nc].ch = 0; memcpy(c[nc].prefix, e.prefix, 4); c[nc].ts = e.timestamp; nc++;
+      }
     }
     const int nd = nc;
     for (int j = 0; j < h.chHistCount() && nc < nd + max; j++) {
       const ChHistEntry& e = h.chAtPos(h.chHistPosNewest(j));
+      if (kid && !_task->kidChannelAllowed(e.ch_idx)) continue;
       bool seen = false;
       for (int k = nd; k < nc; k++) if (c[k].ch == e.ch_idx) seen = true;
       if (seen) continue;
       c[nc].is_ch = true; c[nc].ch = e.ch_idx; c[nc].ts = e.timestamp; nc++;
+    }
+    if (kid && nc == 0) {
+      const uint8_t ch = _task->kidAllowedChannel();
+      if (ch != NodePrefs::NO_CHANNEL) {
+        c[nc].is_ch = true; c[nc].ch = ch; c[nc].ts = 0; nc++;
+      }
     }
     for (int a = 0; a < nc; a++)            // newest first
       for (int b = a + 1; b < nc; b++)
@@ -362,7 +372,8 @@ class HomeScreen : public UIScreen {
       else if (_task->isBLEConnected())   textfit::copy(v, sizeof(rows[0].value), TR("Connected"));
       // The pairing PIN is BLE-specific: show it while BLE is on but not yet
       // bonded. (Not a plain isConnected(): a USB port makes that true.)
-      else if (the_mesh.getBLEPin() != 0) textfit::fmt(v, sizeof(rows[0].value), TR("PIN %d"), (int)the_mesh.getBLEPin());
+      // Hidden in Kid mode so the child cannot pair another phone and turn off Kid mode.
+      else if (!_task->kidModeActive() && the_mesh.getBLEPin() != 0) textfit::fmt(v, sizeof(rows[0].value), TR("PIN %d"), (int)the_mesh.getBLEPin());
       else                                textfit::copy(v, sizeof(rows[0].value), TR("Waiting"));
     } else if (page == ADVERT) {
       add(TR("Send now"), Q_VALUE, QA_ADVERT, 0);
@@ -464,6 +475,11 @@ class HomeScreen : public UIScreen {
   }
 
   void quickAct(int page, const QRow& r) {
+    if (_task->kidModeActive() && r.act != QA_NONE && r.act != QA_MORE &&
+        r.act != QA_TOOL && r.act != QA_LOCK && r.act != QA_CHAT) {
+      _task->showKidLocked();
+      return;
+    }
     switch (r.act) {
       case QA_NONE: break;
       case QA_MORE:
@@ -666,7 +682,7 @@ class HomeScreen : public UIScreen {
       { mute_on,                                                   &ICON_MUTE },
       { _node_prefs && _node_prefs->advert_auto_interval_sec > 0,  &ICON_ADVERT },
       { _task->trail().isActive(),                                 &ICON_TRAIL },
-      { _node_prefs && _node_prefs->loc_share_enabled,             &ICON_MAP_CONTACT },
+      { _task->core().live_share.isActive(),                       &ICON_MAP_CONTACT },
       { the_mesh.repeating(),                                      &ICON_REPEATER },
     };
 
@@ -1586,6 +1602,7 @@ public:
         int32_t  plat = 0, plon = 0;          // a contact's advertised position
         const char* last_text = nullptr;      // the newest message, for a big card
         bool     last_out = false;
+        bool     kid_blocked = false;
 
         if (prefix && _task->favouriteSlotKind(i) == NodePrefs::FAV_KIND_CHANNEL) {
           uint8_t ch_idx = prefix[0];
@@ -1595,30 +1612,36 @@ public:
             // two share the grid and Enter does something different on each.
             display.translateUTF8ToBlocks(name, ch.name, sizeof(name));
             ch_mark = chMarked(name);
+            kid_blocked = !_task->kidChannelAllowed(ch_idx);
             unread   = _task->getChannelUnread(ch_idx);
             overflow = unread > 0 && _task->getChannelUnreadOverflow(ch_idx);
             resolved = true;
-            MessageHistory& h = _task->core().history;
-            for (int j = 0; j < h.chHistCount(); j++) {
-              const ChHistEntry& e = h.chAtPos(h.chHistPosNewest(j));
-              if (e.ch_idx == ch_idx) { last_ts = e.timestamp; last_text = e.text; break; }
+            if (!kid_blocked) {
+              MessageHistory& h = _task->core().history;
+              for (int j = 0; j < h.chHistCount(); j++) {
+                const ChHistEntry& e = h.chAtPos(h.chHistPosNewest(j));
+                if (e.ch_idx == ch_idx) { last_ts = e.timestamp; last_text = e.text; break; }
+              }
             }
           }
         } else if (prefix) {
           if (const ContactInfo* c = the_mesh.lookupContactByPubKey(prefix, NodePrefs::FAVOURITE_PREFIX_LEN)) {
             display.translateUTF8ToBlocks(name, c->name, sizeof(name));
+            kid_blocked = !_task->kidDmAllowed();
             unread   = _task->getDMUnread(c->id.pub_key);
             overflow = unread > 0 && _task->getDMUnreadOverflow(c->id.pub_key);
             resolved = true;
-            last_ts  = c->lastmod;
-            plat = c->gps_lat; plon = c->gps_lon;
-            MessageHistory& h = _task->core().history;
-            const int rp = h.dmHistEntryForContact(c->id.pub_key, 0);
-            if (rp >= 0) { last_text = h.dmAtPos(rp).text; last_out = h.dmAtPos(rp).outgoing; }
+            if (!kid_blocked) {
+              last_ts  = c->lastmod;
+              plat = c->gps_lat; plon = c->gps_lon;
+              MessageHistory& h = _task->core().history;
+              const int rp = h.dmHistEntryForContact(c->id.pub_key, 0);
+              if (rp >= 0) { last_text = h.dmAtPos(rp).text; last_out = h.dmAtPos(rp).outgoing; }
+            }
           }
         }
 
-        if (prefix && !resolved) {
+        if (prefix && !resolved && !_task->kidModeActive()) {
           // The pinned target is gone — prefs outlived the contact/channel list
           // (e.g. a wiped /contacts3; onContactRemoved/onChannelRemoved only
           // catch a live delete). Clear the stale slot so it renders as an empty
@@ -1628,9 +1651,14 @@ public:
         }
 
         if (resolved) {
+          if (kid_blocked) {
+            // Redact pinned DM/room/blocked-channel names and icons in Kid mode.
+            textfit::copy(name, sizeof(name), TR("Disabled"));
+            ch_mark = false;
+          }
           // Reserve space for the unread badge so the name's ellipsis lands
           // before it instead of underneath. Badge and name share one baseline.
-          int  bw = unread > 0 ? display.unreadBadgeWidth(unread, overflow) + 3 : 0;  // badge + 3 px gap
+          int  bw = unread > 0 ? display.unreadBadgeWidth(unread, overflow) + 3 : 0;
           // A tall card (e-ink) has the name at the top and lines of detail
           // under it: when it was last heard (a channel: its last post) and,
           // for a contact with a position, how far away it is.
@@ -1647,7 +1675,7 @@ public:
           // A card six lines tall on a screen 40 characters wide (the 4.2"):
           // the newest message under the name, how long ago and how far along
           // the bottom.
-          if (th >= 6 * line_h && display.width() >= 40 * display.getCharWidth()) {
+          if (!kid_blocked && th >= 6 * line_h && display.width() >= 40 * display.getCharWidth()) {
             display.setColor(sel ? UIColor::window_bkg : UIColor::primary_txt);
             const int by = ty + th - line_h - 3;   // the bottom line
             const uint32_t now = rtc_clock.getCurrentTime();
@@ -1756,6 +1784,14 @@ public:
     return KEY_LEFT;
   }
 
+  void onShow() override {
+    _tile_menu.active = false;
+    _pin_target_slot = -1;
+    _quick_edit = false;
+    _quick_dirty = false;
+    _shutdown_init = false;
+  }
+
   EditMode editMode() override { return isQuickPage(_page) && _quick_edit ? EDIT_VALUE : EDIT_NONE; }
 
   bool handleInput(char c) override {
@@ -1763,6 +1799,7 @@ public:
     if (c == KEY_CANCEL && _task->oneButtonUi() && !_tile_menu.active && !_quick_edit) { turnPage(-1); return true; }
     // Map page: "GPS is off" before a share (the tile menu, free on this page).
     if (_page == HomePage::MAP && _tile_menu.active) {
+      if (_task->kidModeActive()) { _tile_menu.active = false; _task->showKidLocked(); return true; }
       if (_tile_menu.handleInput(c) == PopupMenu::SELECTED && _tile_menu.selectedIndex() == 0) {
         _task->toggleGPS(false);
         _task->showAlert(TR("GPS on, share once it has a fix"), 1500);
@@ -1775,6 +1812,7 @@ public:
     if (_page == HomePage::FAVOURITES) {
       // The tile menu consumes all input while open.
       if (_tile_menu.active) {
+        if (_task->kidModeActive()) { _tile_menu.active = false; _pin_target_slot = -1; _task->showKidLocked(); return true; }
         auto res = _tile_menu.handleInput(c);
         if (res == PopupMenu::SELECTED && _pin_target_slot >= 0) {
           if (_tile_menu.selectedIndex() == 1) {          // Replace
@@ -1803,6 +1841,7 @@ public:
         // Filled tile → Unpin / Replace. An empty tile has nothing to offer:
         // its Enter already opens the picker.
         if (favSlotPrefix(_fav_sel)) {
+          if (_task->kidBlock()) return true;
           _pin_target_slot = _fav_sel;
           _tile_menu.begin(TR("Slot options"), 2);
           _tile_menu.addItem(TR("Unpin"));
@@ -1813,6 +1852,15 @@ public:
       if (c == KEY_ENTER) {
         // Filled slot → open its conversation, empty slot → in-place pin picker.
         const uint8_t* pfx = favSlotPrefix(_fav_sel);
+        if (_task->kidModeActive()) {
+          if (pfx && _task->favouriteSlotKind(_fav_sel) == NodePrefs::FAV_KIND_CHANNEL &&
+              _task->kidChannelAllowed(pfx[0]) && chanctl::exists(pfx[0])) {
+            _task->openChannelHistory(pfx[0]);
+            return true;
+          }
+          _task->showKidLocked();
+          return true;
+        }
         if (!pfx) { _task->pickFavouriteTarget(_fav_sel); return true; }
         if (_task->favouriteSlotKind(_fav_sel) == NodePrefs::FAV_KIND_CHANNEL) {
           _task->openChannelHistory(pfx[0]);
@@ -1832,6 +1880,7 @@ public:
     }
 
     if (isQuickPage(_page) && _quick_edit) {
+      if (_task->kidModeActive()) { _quick_edit = false; _quick_dirty = false; _task->showKidLocked(); return true; }
       // Changing a bar: shown live, saved once on the way out.
       if ((c == KEY_LEFT || c == KEY_RIGHT) && _node_prefs) {
         QRow rows[QUICK_MAX];
@@ -1896,6 +1945,7 @@ public:
       return true;
     }
     if (c == KEY_CONTEXT_MENU && _page == HomePage::MAP) {
+      if (_task->kidBlock()) return true;
       if (_task->hasGPS() && !_task->getGPSState()) {   // its last fix may be stale: asked first
         _tile_menu.begin(TR("GPS is off"), 2);
         _tile_menu.addItem(TR("Enable GPS"));

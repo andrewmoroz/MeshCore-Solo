@@ -240,6 +240,7 @@ void UITask::quickPanelBuild() {
   lv_obj_set_style_bg_opa(s_slider, LV_OPA_COVER, LV_PART_MAIN);
   lv_obj_add_event_cb(s_slider, onBrightness, LV_EVENT_VALUE_CHANGED, NULL);
   lv_obj_add_event_cb(s_slider, onBrightness, LV_EVENT_RELEASED, NULL);
+  lv_obj_add_event_cb(s_slider, onBrightness, LV_EVENT_PRESS_LOST, NULL);
 
   lv_obj_t* grip = lv_obj_create(s_panel);   // the handle: it goes back up
   lv_obj_remove_style_all(grip);
@@ -321,7 +322,7 @@ void UITask::quickPanelRefresh() {
 #endif
   tileSet(T_ADVERT, UI_SYMBOL_RADIO, TR("Advert"), _prefs && _prefs->advert_auto_interval_sec > 0);
   tileSet(T_TRAIL, UI_SYMBOL_ROUTE, TR("Trail"), _core->trail.isActive());
-  tileSet(T_SHARE, UI_SYMBOL_PIN, TRC("quick panel", "Live share"), _prefs && _prefs->loc_share_enabled);
+  tileSet(T_SHARE, UI_SYMBOL_PIN, TRC("quick panel", "Live share"), _core->live_share.isActive());
   tileSet(T_LOCK, UI_SYMBOL_LOCK, TR("Lock"), false);
   if (_prefs) {
     const int pct = _prefs->display_brightness_pct ? _prefs->display_brightness_pct
@@ -335,6 +336,7 @@ void UITask::quickPanelTile(int t, bool hold) {
   using namespace qpanel;
   crashlog::note("panel %d%s", t, hold ? " hold" : "");
   if (hold || t == T_ADVERT || t == T_LOCK) {
+    if (kidModeActive() && t == T_ADVERT) { kidBlock(); return; }
     quickPanelClose(false);
     switch (t) {
       case T_BT:     showSettings(); break;   // Connections, at the top
@@ -348,6 +350,7 @@ void UITask::quickPanelTile(int t, bool hold) {
     }
     return;
   }
+  if (kidBlock()) return;
   // The tile shows what changed: no toast saying it again.
   switch (t) {
     case T_BT:    setBluetooth(!isBluetoothEnabled()); break;

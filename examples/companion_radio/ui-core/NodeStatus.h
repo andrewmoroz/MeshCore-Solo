@@ -15,6 +15,7 @@
 #include "Telemetry.h"
 #include "../LiveTrack.h"
 #include "../GeoUtils.h"
+#include "KidMode.h"
 
 class NodeStatus {
 public:
@@ -23,6 +24,7 @@ public:
   void begin(LiveTrackStore* live) { _live = live; instance() = this; }
 
   void ask(const uint8_t* pub_key) {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return;
     if (_state == WAITING && about(pub_key)) return;   // once is enough
     memcpy(_key, pub_key, sizeof(_key));
     _stats_len = _lpp_len = 0;
@@ -31,10 +33,18 @@ public:
     send(_server ? REQ_TYPE_GET_STATUS : REQ_TYPE_GET_TELEMETRY_DATA);
   }
 
+  void cancel() {
+    if (_state != IDLE) the_mesh.cancelUiRequest();
+    _next_telemetry = false;
+    memset(_key, 0, sizeof(_key));
+    _stats_len = _lpp_len = 0;
+    if (_state != IDLE) set(IDLE);
+  }
+
   void loop() {
     if (_next_telemetry) {   // not from the answer's own callback: a packet sent deep in a received one's stack
       _next_telemetry = false;
-      send(REQ_TYPE_GET_TELEMETRY_DATA);
+      if (kidmode::dmAllowed(the_mesh.getNodePrefs())) send(REQ_TYPE_GET_TELEMETRY_DATA);
     } else if (_state == WAITING && millis() - _sent_ms > _timeout_ms) {
       set(hasAnswer() ? DONE : NO_REPLY);
     }
@@ -123,6 +133,7 @@ private:
 
   // An answer after the time was up counts as well.
   void take(const uint8_t* data, uint8_t len) {
+    if (_state == IDLE || !kidmode::dmAllowed(the_mesh.getNodePrefs())) return;
     _heard_ms = millis();
     if (_asked == REQ_TYPE_GET_STATUS) {
       if (len < STATS_MIN) { set(NO_REPLY); return; }

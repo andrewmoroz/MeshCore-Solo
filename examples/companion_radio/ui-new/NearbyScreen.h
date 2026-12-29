@@ -712,11 +712,11 @@ class NearbyScreen : public UIScreen, protected NearbyModel {
     // A saved contact (not a scan row): its telemetry permissions -- only where
     // Privacy says "Allowed" do they count -- its path and its advert.
     if (ci && contactctl::telemetryPerContact(_task->getNodePrefs())) {
-      buildTelemLabel(contactctl::telemetry(*ci));
+      buildTelemLabel(_task->kidModeActive() ? 0 : contactctl::telemetry(*ci));
       addValue(_telem_label, ACT_TELEM);
     }
     if (ci) add(TR("Path / trace"), ACT_ROUTE);
-    if (ci && contactctl::hasPath(*ci)) add(TR("Reset path"), ACT_RESET_PATH);
+    if (ci && the_mesh.contactOutPathForUi(*ci) != OUT_PATH_UNKNOWN) add(TR("Reset path"), ACT_RESET_PATH);
     if (ci) add(TR("Share nearby"), ACT_SHARE);
     if (is_admin_target)       add(TR("Admin"), ACT_ADMIN);
     if (is_contact && has_key) add(TR("Delete contact"), ACT_DELETE);
@@ -746,6 +746,12 @@ class NearbyScreen : public UIScreen, protected NearbyModel {
 
   void cycleMenuValue(int i, int dir = 1) {
     if (i < 0 || i >= _menu_action_count) return;
+    const Action a = _menu_actions[i];
+    if (a != ACT_SORT && a != ACT_FAV && a != ACT_FLOW && a != ACT_TELEM) return;
+    if (_task->kidModeActive() && a != ACT_SORT) {
+      _task->showKidLocked();
+      return;
+    }
     if (_menu_actions[i] == ACT_SORT) {
       _sort = (_sort == SORT_DIST) ? SORT_TIME : SORT_DIST;
       buildSortLabel();
@@ -769,6 +775,10 @@ class NearbyScreen : public UIScreen, protected NearbyModel {
   }
 
   void runAction(Action a) {
+    if (_task->kidModeActive() && a != ACT_NAV && a != ACT_MAP && a != ACT_SORT && a != ACT_FIND) {
+      _task->showKidLocked();
+      return;
+    }
     switch (a) {
       case ACT_NAV: {
         const Entry* e = selected();
@@ -958,10 +968,11 @@ class NearbyScreen : public UIScreen, protected NearbyModel {
       display.setCursor(tx, y);
       display.print(TR("Path:"));
       int x = tx + display.getTextWidth(TR("Path: "));
-      if (ci.out_path_len == 0xFF) {
+      const uint8_t plen = the_mesh.contactOutPathForUi(ci);
+      if (plen == OUT_PATH_UNKNOWN) {
         display.print(TR(" flood"));
       } else {
-        const int hops = ci.out_path_len & 63;
+        const int hops = plen & 63;
         const int r = lh / 4 > 2 ? lh / 4 : 2, cy = y + lh / 2 - 1, gap = r + 3;
         // up to 5 rings, as many as leave room for the count after them
         const int fit = (x0 + w - 2 - x - display.getTextWidth(TR("5 hops"))) / (2 * r + 1 + gap) - 2;
@@ -1276,9 +1287,10 @@ class NearbyScreen : public UIScreen, protected NearbyModel {
     d.drawTextEllipsized(px, y, pw, buf); y += step;
     ContactInfo ci;
     if (e.contact_idx >= 0 && the_mesh.getContactByIdx(e.contact_idx, ci)) {
-      if (ci.out_path_len == 0xFF) textfit::copy(buf, sizeof(buf), TR("Path: flood"));
-      else if ((ci.out_path_len & 63) == 0) textfit::copy(buf, sizeof(buf), TR("Path: direct"));
-      else textfit::fmt(buf, sizeof(buf), TRP("Path: %d hop", "Path: %d hops", ci.out_path_len & 63), ci.out_path_len & 63);
+      const uint8_t plen = the_mesh.contactOutPathForUi(ci);
+      if (plen == OUT_PATH_UNKNOWN) textfit::copy(buf, sizeof(buf), TR("Path: flood"));
+      else if ((plen & 63) == 0) textfit::copy(buf, sizeof(buf), TR("Path: direct"));
+      else textfit::fmt(buf, sizeof(buf), TRP("Path: %d hop", "Path: %d hops", plen & 63), plen & 63);
       d.drawTextEllipsized(px, y, pw, buf); y += step;
     }
 
@@ -1621,6 +1633,30 @@ public:
     return (mq_delay > 0 && mq_delay < ret) ? mq_delay : ret;
   }
 
+  // Rebuild stored node list and open action menu/route in place when Kid mode
+  // turns off via CLI while viewing Nearby (restoring favs/sort/telem/path).
+  void refreshAfterKidOff() {
+    if (_source != SRC_STORED) return;
+    bool kept = refreshKeepingSelection();
+    _list_refresh_ms = millis();
+    if (_route.active()) {
+      if (!_route.open(_task, _route_key)) _route.close();
+    }
+    if (!kept || (_map && (_sel >= _count || !hasPos(_entries[_sel])))) {
+      _detail = false;
+      _nav = false;
+      _menu.active = false;
+      if (_map) {
+        int k = positioned(0, 1);
+        if (k >= 0) _sel = k;
+        else _map = false;
+      }
+    } else if (_menu.active) {
+      openActionMenu();
+    }
+    if (_detail || _nav || _map) _detail_refresh_ms = _list_refresh_ms;
+  }
+
   // The nodes map, from outside the list (the sim harness).
   bool openMap() {
     int i = positioned(0, 1);
@@ -1770,7 +1806,13 @@ public:
         // else: row isn't an eligible admin target -- ignore, stay on the picker.
         return true;
       }
-      if (_count == 0) { if (_source == SRC_STORED && !_find.on()) enterScan(); return true; }
+      if (_count == 0) {
+        if (_source == SRC_STORED && !_find.on()) {
+          if (_task->kidModeActive()) _task->showKidLocked();
+          else enterScan();
+        }
+        return true;
+      }
       _detail = true;
       _detail_refresh_ms = millis();
       return true;

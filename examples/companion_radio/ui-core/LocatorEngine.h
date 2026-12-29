@@ -13,6 +13,7 @@
 #include "UiEvents.h"
 #include "CourseEngine.h"
 #include "LiveShareEngine.h"
+#include "KidMode.h"
 
 class LocatorEngine {
 public:
@@ -105,11 +106,21 @@ public:
     return false;
   }
 
+  // While Kid mode is active, only saved waypoints (kind == 0) are permitted:
+  // DM contacts (kind == 1) and channel/room [LOC] shares (kind == 2, whose
+  // source channel is not persisted in NodePrefs) are hidden and silenced.
+  bool kidTargetAllowed() const {
+    if (!_prefs || !kidmode::active(_prefs)) return true;
+    return !_prefs->locator_has_target || _prefs->locator_target_kind == 0;
+  }
+  bool hasVisibleTarget() const { return _prefs && _prefs->locator_has_target && kidTargetAllowed(); }
+  bool isActive() const { return _prefs && _prefs->locator_enabled && hasVisibleTarget(); }
+
   // Resolved position of the active target. Gated only on a target being set,
   // independent of whether the Locator alert is enabled, so a destination you
   // set still shows on the map.
   bool activeTargetPos(int32_t& lat, int32_t& lon) const {
-    if (!_prefs || !_prefs->locator_has_target) return false;
+    if (!hasVisibleTarget()) return false;
     if (_prefs->locator_target_kind == 1)
       return resolvePersonPos(_prefs->locator_key, lat, lon);
     if (_prefs->locator_target_kind == 2) {
@@ -139,7 +150,7 @@ private:
   // band on the "leave" edge stops it chattering at the boundary, and the first
   // reading after arming only seeds the inside/outside state.
   void evaluate() {
-    if (!_prefs || !_prefs->locator_enabled || !_prefs->locator_has_target) {
+    if (!isActive()) {
       _known = false;
       return;
     }
@@ -174,8 +185,8 @@ private:
   void proximityBeeper() {
     static const uint32_t BEEP_MIN_MS = 150;    // fastest cadence (at the target)
     static const uint32_t BEEP_MAX_MS = 2000;   // slowest cadence (at the edge)
-    if (!_prefs || !_prefs->locator_enabled || !_prefs->locator_beeper
-        || !_prefs->locator_has_target || _prefs->locator_mode == 1) {  // leave-only mode: no homing
+    if (!isActive() || !_prefs->locator_beeper
+        || _prefs->locator_mode == 1) {  // leave-only mode: no homing
       return;
     }
     if (!_beep_check.due(250UL)) return;

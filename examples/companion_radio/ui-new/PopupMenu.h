@@ -234,6 +234,7 @@ struct PopupMenu {
   }
 
   int selectedIndex() const { return _sel; }
+  bool selectedIsValue() const { return _sel >= 0 && _sel < _count && ((_value_mask >> _sel) & 1u) != 0; }
   int count() const { return _count; }
   void setSelected(int i) { if (i >= 0 && i < _count) _sel = i; }
 };

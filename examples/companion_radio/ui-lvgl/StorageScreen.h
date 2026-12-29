@@ -291,11 +291,26 @@ static void refreshSizes() {
 
 static void onOpenStorage(lv_event_t* e) { (void)e; s_ui->showStorage(); }
 static void onHistKeep(lv_event_t* e) {
-  s_ui->storageKeep((int)choiceSelected((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    int keep_idx = histstore::KEEP_DEFAULT;
+    for (int i = 0; i < histstore::KEEP_COUNT; i++) if (histstore::KEEP[i] == s_archive.keep()) keep_idx = i;
+    choiceSetSelected(dd, keep_idx);
+    return;
+  }
+  s_ui->storageKeep((int)choiceSelected(dd));
 }
 static void onHistClear(lv_event_t* e) { (void)e; s_ui->storageClearHistory(); }
 static void onLiveCap(lv_event_t* e) {
-  s_ui->storageLiveCap((int)choiceSelected((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    int cap_idx = mapview::LIVE_CAP_DEFAULT;
+    for (int i = 0; i < mapview::LIVE_CAP_COUNT; i++)
+      if (((uint64_t)mapview::LIVE_CAP_MB[i] << 20) == mapview::s_live_cache.limit()) cap_idx = i;
+    choiceSetSelected(dd, cap_idx);
+    return;
+  }
+  s_ui->storageLiveCap((int)choiceSelected(dd));
 }
 static void onLiveClear(lv_event_t* e) { (void)e; s_ui->storageClearLive(); }
 static void onFormatAsk(lv_event_t* e) { (void)e; s_ui->storageFormatAsk(); }
@@ -392,6 +407,7 @@ void UITask::pollStorage() {
 }
 
 void UITask::storageKeep(int idx) {
+  if (kidBlock()) { buildStorage(); return; }
   if (idx < 0 || idx >= histstore::KEEP_COUNT) return;
   lvport::saveHistKeep(idx);
   s_archive.setKeep(histstore::KEEP[idx]);
@@ -401,6 +417,7 @@ void UITask::storageKeep(int idx) {
 
 void UITask::storageClearHistory() {
   using namespace storeview;
+  if (kidBlock()) return;
   if (!tapConfirmed(s_clear_lbl, TR("Tap again to delete"))) return;
   s_archive.clearAll();
   _core->history.clearAll();
@@ -409,6 +426,7 @@ void UITask::storageClearHistory() {
 }
 
 void UITask::storageLiveCap(int idx) {
+  if (kidBlock()) { buildStorage(); return; }
   if (idx < 0 || idx >= mapview::LIVE_CAP_COUNT) return;
   lvport::saveLiveCap(idx);
   mapview::s_live_cache.setLimit((uint64_t)mapview::LIVE_CAP_MB[idx] << 20);   // trimmed in the background
@@ -416,6 +434,7 @@ void UITask::storageLiveCap(int idx) {
 
 void UITask::storageClearLive() {
   using namespace storeview;
+  if (kidBlock()) return;
   if (!tapConfirmed(s_live_lbl, TR("Tap again to delete"))) return;
   mapview::s_live_cache.clearAll();   // a few files per loop (mapDownloadTick)
   showToast(TR("Deleting live map tiles"));
@@ -439,6 +458,7 @@ static lv_obj_t* fmtButton(lv_obj_t* row, const char* text, uint32_t bg, bool go
 
 void UITask::storageFormatAsk() {
   using namespace storeview;
+  if (kidBlock()) return;
   if (s_fmt_overlay) return;
   lv_obj_t* panel = popupOpen(screen(), POP_FIT, s_fmt_overlay);
   lv_obj_set_style_pad_row(panel, 8, 0);
@@ -456,14 +476,15 @@ void UITask::storageFormatAsk() {
 // computer): everything that holds a file open on it. cardInUse() says what
 // can't be stopped now, nullptr when nothing; cardRelease() closes the rest.
 const char* UITask::cardInUse() const {
-  if (coverageBusy()) return TR("Coverage is being uploaded - try again after it");
+  if (coverageWorkerBusy()) return TR("Coverage is being uploaded - try again after it");
   if (otaBusy()) return TR("An update is running - try again after it");   // the restart would cut it off
-  if (routemap::s_imp != routemap::IMP_IDLE) return TR("A route is being imported - try again in a moment");
+  if (routemap::loadImp() != routemap::IMP_IDLE) return TR("A route is being imported - try again in a moment");
   return nullptr;
 }
 void UITask::cardRelease() {
   storeview::stopWalk();
   if (mapview::s_dl.active()) mapDownloadStop();
+  mapview::s_dl.liveEnd();
   gallery::s_dec.end();   // the thumbnail under way
   _core->coverage.pause();
   trailJournalTick(true);
@@ -472,6 +493,7 @@ void UITask::cardRelease() {
 
 void UITask::storageFormatTap(bool go) {
   using namespace storeview;
+  if (go && kidBlock()) go = false;
   if (!go) {
     if (s_fmt_overlay) lvport::deleteLater(s_fmt_overlay);
     s_fmt_overlay = s_fmt_go_lbl = nullptr;
@@ -536,6 +558,14 @@ static void usbPanel(const char* title, const char* text, bool buttons) {
 
 namespace splash { static bool up(); }   // Splash.h
 
+void UITask::usbDismissPrompt() {
+  using namespace usbview;
+  if (s_overlay && !lvport::usbDriveOn()) {
+    lvport::deleteLater(s_overlay);
+    s_overlay = nullptr;
+  }
+}
+
 void UITask::usbPoll() {
   using namespace usbview;
   static Every next;
@@ -550,27 +580,26 @@ void UITask::usbPoll() {
     restartScreen(TR("The computer has given the SD card back."));
     return;
   }
-  // Not over the lock screen (slider or PIN): a cable plugged in while locked
-  // is noticed once the screen is unlocked.
-  if (locked()) return;
-  bool host = lvport::usbHost();
-  if (host == s_host) return;
-  s_host = host;
-  if (host) {   // just plugged into a computer
-    wake();
-    usbPanel(TR("Connected to a computer"),
-             TR("Lend the SD card to the computer as a USB drive? Until you eject it there, the device "
-             "can't use the card (maps, message history). Charging and USB work either way."), true);
-  } else if (s_overlay) {   // unplugged before choosing
-    lv_obj_delete(s_overlay);
-    s_overlay = nullptr;
+  // Always track unplug even while locked or in Kid mode so replugging after
+  // unlock still triggers the prompt; gate only presenting the prompt itself.
+  const bool host = lvport::usbHost();
+  if (!host) {
+    s_host = false;
+    if (s_overlay) { lv_obj_delete(s_overlay); s_overlay = nullptr; }
+    return;
   }
+  if (locked() || kidModeActive() || host == s_host) return;
+  s_host = true;
+  wake();
+  usbPanel(TR("Connected to a computer"),
+           TR("Lend the SD card to the computer as a USB drive? Until you eject it there, the device "
+           "can't use the card (maps, message history). Charging and USB work either way."), true);
 }
 
 void UITask::usbTap(bool drive) {
   using namespace usbview;
   if (s_overlay) { lvport::deleteLater(s_overlay); s_overlay = nullptr; }
-  if (!drive || locked()) return;
+  if (!drive || locked() || kidBlock()) return;
   if (const char* why = cardInUse()) { showToast(why, 3000); return; }
   cardRelease();
   if (!lvport::usbDriveStart()) { showToast(TR("No SD card to share"), 3000); return; }
@@ -578,3 +607,7 @@ void UITask::usbTap(bool drive) {
            TR("The computer has the SD card now. Eject it there (or unplug the cable) when you're done - "
            "the device then restarts."), false);
 }
+
+#if defined(SIM_PLATFORM)
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_storage_walking() { return storeview::s_walking || storeview::s_depth > 0; }
+#endif

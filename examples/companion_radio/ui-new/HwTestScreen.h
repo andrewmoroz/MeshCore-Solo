@@ -84,12 +84,16 @@ class HwTestScreen : public UIScreen {
     }
   }
 
+public:
   void stopPart() {
     switch (_step) {
       case LIGHT:
-        if (_task->_display && _task->_display->hasFrontlight()) _task->_display->setFrontlight(_front_was);
+        if (_task->_display && _task->_display->hasFrontlight()) _task->_display->setFrontlight(_front_was && !_task->kidModeActive());
         _task->applyBrightness();
         break;
+#ifdef PIN_BUZZER
+      case SOUND: _task->stopMelody(); break;
+#endif
 #ifdef PIN_VIBRATION
       case VIB: _task->vibration.stop(); break;
 #endif
@@ -101,6 +105,7 @@ class HwTestScreen : public UIScreen {
       default: break;
     }
   }
+private:
 
   void startPart() {
     _tick = 0;

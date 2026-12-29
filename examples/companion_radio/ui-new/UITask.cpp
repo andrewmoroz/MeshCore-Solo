@@ -177,8 +177,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   }
 #endif
 
-  // Lock device on boot if password is enabled to prevent bypassing it by resetting device
-  if (passwordLockEnabled()) {
+  // Lock device on boot if password is enabled to prevent bypassing it by resetting device.
+  // While kid mode is active, the PIN guards leaving kid mode rather than screen wake.
+  if (screenUnlockNeedsPin()) {
     _locked = true;
     // Add BOOT_SCREEN_MILLIS to make sure splash screen still shows
     _lock_wake_until = millis() + BOOT_SCREEN_MILLIS + 5000;
@@ -279,11 +280,13 @@ void UITask::gotoBotScreen()       { setCurrScreen(bot_screen); }
 void UITask::gotoNearbyScreen()    { setCurrScreen(nearby_screen); }
 
 void UITask::pickAdminTarget() {
+  if (kidBlock()) return;
   setCurrScreen(nearby_screen);   // runs NearbyScreen::onShow()'s reset first
   ((NearbyScreen*)nearby_screen)->startPickAdminTarget();
 }
 
 void UITask::openAdminFor(const ContactInfo& ci, bool from_picker) {
+  if (kidBlock()) return;
   setCurrScreen(admin_screen);   // runs AdminScreen::onShow()'s reset first
   ((AdminScreen*)admin_screen)->startFor(ci, from_picker);
 }
@@ -304,9 +307,9 @@ void UITask::gotoStatusScreen(uint8_t tab) {
 }
 void UITask::gotoRepeaterScreen()  { setCurrScreen(repeater_screen); }
 void UITask::gotoClockTools()      { setCurrScreen(clock_tools); }
-void UITask::gotoFlashlight()      { setCurrScreen(flashlight); }
+void UITask::gotoFlashlight()      { if (kidBlock()) return; setCurrScreen(flashlight); }
 #ifdef SOLO_HWTEST
-void UITask::gotoHwTest()          { setCurrScreen(hwtest_screen); }
+void UITask::gotoHwTest()          { if (kidBlock()) return; setCurrScreen(hwtest_screen); }
 
 void UITask::hwtestLine(char* out, int n) {
   CayenneLPP lpp(160);
@@ -388,6 +391,7 @@ void UITask::openSosView(uint32_t ms) {
 }
 
 void UITask::startSos(bool trial) {
+  if (kidBlock()) return;
   const bool replace = _core->sos.trial() && !trial;   // a real one doesn't wait for a trial
   if (!_core->sos.idle() && !replace) { openSosView(SOS_VIEW_MS); return; }
   if (!SosEngine::hasTargets(_node_prefs)) {
@@ -403,6 +407,7 @@ void UITask::startSos(bool trial) {
 }
 
 void UITask::onBackHeld() {
+  if (kidBlock()) return;
   if (_node_prefs && _node_prefs->sos_enabled) startSos();
   else if (!_core->sos.idle()) openSosView(SOS_VIEW_MS);
 }
@@ -452,6 +457,30 @@ void UITask::onSosRunning(bool running) {
   if (!_node_prefs) return;
   buzzer.setVolume(running ? 4 : _node_prefs->buzzer_volume);   // the countdown and the beep: to be heard, not to be polite
 #endif
+}
+
+void UITask::onKidModeActivated() {
+  _gps_search = false;
+  _ob_edit = false;
+  if (!_core || !_core->clock.isRinging()) {
+    stopMelody();
+#ifdef PIN_BUZZER
+    soundctl::clearBuzz();
+#endif
+  }
+  if (_display && _display->hasFrontlight()) _display->setFrontlight(false);
+#ifdef LILYGO_TECHO_LITE_KEYSHIELD
+  extern void techo_keyshield_backlight_set(bool on);
+  techo_keyshield_backlight_set(false);
+#endif
+#if defined(BACKLIGHT_BTN)
+#if defined(DISP_BACKLIGHT)
+  digitalWrite(DISP_BACKLIGHT, LOW);
+#elif defined(EXP_PIN_BACKLIGHT)
+  expander.digitalWrite(EXP_PIN_BACKLIGHT, LOW);
+#endif
+#endif
+  _next_refresh = 0;
 }
 
 void UITask::sosSounds() {
@@ -567,6 +596,7 @@ void UITask::drainCoreEvents() {
       notify(ev.flag ? UIEventType::advertReceivedFlood : UIEventType::advertReceivedZeroHop);
       break;
     case UiEventType::SosSent:
+      if (kidModeActive()) break;
       if (ev.flag) { openSosView(SOS_VIEW_MS); playMelody(soundctl::MEL_ARRIVE); }
       _next_refresh = 0;
       break;
@@ -585,6 +615,7 @@ void UITask::drainCoreEvents() {
       _next_refresh = 0;
       break;
     case UiEventType::SosTrialOver:
+      if (kidModeActive()) break;
       showAlert(TR("SOS test: no answer"), 5000);
       _next_refresh = 0;
       break;
@@ -603,6 +634,7 @@ void UITask::drainCoreEvents() {
       break;
     }
     case UiEventType::SosAcked:
+      if (kidModeActive()) break;
       openSosView(SOS_VIEW_MS);
       playMelody(ev.flag ? soundctl::MEL_ALARM : soundctl::MEL_ARRIVE);
       break;
@@ -805,49 +837,58 @@ void UITask::simCompose(const char* text) {
 #endif
 
 void UITask::openContactDM(const ContactInfo& ci) {
+  if (!kidDmAllowed()) { showKidLocked(); return; }
   ((MessagesScreen*)messages_screen)->reset();
   ((MessagesScreen*)messages_screen)->enterDM(ci);
   setCurrScreen(messages_screen);
 }
 
 void UITask::openChannelHistory(uint8_t channel_idx) {
+  if (!kidChannelAllowed(channel_idx)) { showKidLocked(); return; }
   ((MessagesScreen*)messages_screen)->reset();
   ((MessagesScreen*)messages_screen)->enterChannel(channel_idx);
   setCurrScreen(messages_screen);
 }
 
 void UITask::openRoomServer(const ContactInfo& ci) {
+  if (!kidDmAllowed()) { showKidLocked(); return; }
   ((MessagesScreen*)messages_screen)->reset();
   ((MessagesScreen*)messages_screen)->enterRoom(ci);
   setCurrScreen(messages_screen);
 }
 
 void UITask::shareToMessage(const char* text) {
+  if (kidBlock()) return;
   ((MessagesScreen*)messages_screen)->startShare(text);
   setCurrScreen(messages_screen);
 }
 
 void UITask::pickLocShareTarget() {
+  if (kidBlock()) return;
   ((MessagesScreen*)messages_screen)->startPickTarget();
   setCurrScreen(messages_screen);
 }
 
 void UITask::pickSosContact(int slot) {
+  if (kidBlock()) return;
   ((MessagesScreen*)messages_screen)->startPickSos(slot);
   setCurrScreen(messages_screen);
 }
 
 void UITask::pickFavouriteTarget(int slot) {
+  if (kidBlock()) return;
   ((MessagesScreen*)messages_screen)->startPickFavourite(slot);
   setCurrScreen(messages_screen);
 }
 
 void UITask::pickBotChannelTarget() {
+  if (kidBlock()) return;
   ((MessagesScreen*)messages_screen)->startPickBotChannel();
   setCurrScreen(messages_screen);
 }
 
 void UITask::pickBotRoomTarget() {
+  if (kidBlock()) return;
   ((MessagesScreen*)messages_screen)->startPickBotRoom();
   setCurrScreen(messages_screen);
 }
@@ -874,19 +915,20 @@ int  UITask::getRoomUnreadCount() const { return _core->roomUnread(); }
 void UITask::clearRoomUnread()          { _core->clearRoomUnread(); }
 
 int UITask::getChannelUnreadCount() const {
-  return ((MessagesScreen*)messages_screen)->getTotalChannelUnread();
+  return _core ? _core->visibleChannelUnread() : 0;
 }
 
 uint8_t UITask::getChannelUnread(uint8_t channel_idx) const {
+  if (!kidChannelAllowed(channel_idx)) return 0;
   return ((MessagesScreen*)messages_screen)->chUnread(channel_idx);
 }
 
 bool UITask::getChannelUnreadOverflow(uint8_t channel_idx) const {
-  return ((MessagesScreen*)messages_screen)->chUnreadOverflow(channel_idx);
+  return _core && _core->visibleChannelUnreadOverflow(channel_idx);
 }
 
 bool UITask::getAnyChannelUnreadOverflow() const {
-  return ((MessagesScreen*)messages_screen)->anyChannelUnreadOverflow();
+  return _core && _core->visibleChannelUnreadOverflow();
 }
 
 bool UITask::getAnyUnreadOverflow() const {
@@ -921,6 +963,13 @@ void UITask::showAlert(const char* text, int duration_millis) {
   if (!alertShowing() || _alert_badge) _alert_t0 = millis();   // a banner already down only changes its text
   _alert_badge = false;
   _alert_expiry = (millis() + duration_millis) | 1;   // 0 means none
+  if (_locked && _display && _display->isOn()) {
+    // Keep a locked screen awake past _alert_expiry (+1500 ms settle margin)
+    // so the clean post-expiry frame renders and commits before turnOff().
+    const unsigned long min_wake = _alert_expiry + 1500;
+    if ((int32_t)(min_wake - _lock_wake_until) > 0) _lock_wake_until = min_wake;
+  }
+  _next_refresh = 0;
 }
 
 void UITask::notify(UIEventType t) {
@@ -946,6 +995,12 @@ if (soundctl::buzzing(buzzer)) {   // a bot !buzz plays on: this one's overrides
 // Incoming message (UiEventType::MessageArrived, filed by the Core already):
 // alert overlay, wake the display, and the per-contact / per-channel sound.
 void UITask::onMessageArrived(const UiEvent& ev) {
+  if (kidModeActive()) {
+    const bool ok = ev.kind == UIEventType::channelMessage
+        ? kidChannelAllowed(ev.idx)
+        : kidDmAllowed();
+    if (!ok) return;
+  }
   // No toast when the message lands in the thread that is open on screen:
   // it already shows up there, and the box would only cover it.
   bool in_view = curr == messages_screen && _display && _display->isOn() && !_locked &&
@@ -981,6 +1036,12 @@ void UITask::onMessageArrived(const UiEvent& ev) {
 
 // The sound of the message's own conversation.
 void UITask::notifyMessage(const UiEvent& ev) {
+  if (kidModeActive()) {
+    const bool ok = ev.kind == UIEventType::channelMessage
+        ? kidChannelAllowed(ev.idx)
+        : kidDmAllowed();
+    if (!ok) return;
+  }
   if (ev.kind == UIEventType::contactMessage && ev.flag) {
     memcpy(_last_notif_dm_prefix, ev.key, 4);
     _last_notif_dm_valid = true;
@@ -1019,6 +1080,7 @@ void UITask::userLedHandler() {
 // wrap scratch (s_wrap_*): one render path, one thread.
 void UITask::renderAlertOverlay() {
   if (_alert_badge) { renderMsgBadge(); return; }
+  _alert_drawn = _display->isEink();
   _display->setTextSize(1);
   const int lh    = _display->getLineHeight();
   const int pad   = 3;
@@ -1084,7 +1146,13 @@ void UITask::setCurrScreen(UIScreen* c) {
   // begin()) stays nullptr thanks to the in-class initialisers. Bail here so
   // that mistake is an inert no-op instead of a null deref in render()/poll().
   if (!c) return;
+  if (settings && curr == settings && c != settings) static_cast<SettingsScreen*>(settings)->cancelPinEntry();
   if (flashlight && curr == flashlight && c != flashlight) applyBrightness();   // its full brightness goes with it
+  if (ringtone_edit && curr == ringtone_edit && c != ringtone_edit) stopMelody();
+#ifdef SOLO_HWTEST
+  if (hwtest_screen && curr == hwtest_screen && c != hwtest_screen) static_cast<HwTestScreen*>(hwtest_screen)->stopPart();
+#endif
+  if (c != curr && !_unlock_kb) _kb.beginFrame();
   curr = c;
   _ob_edit = false;     // a value being edited stays with its screen
   c->onShow();          // central per-visit reset hook (see UIScreen::onShow)
@@ -1092,6 +1160,7 @@ void UITask::setCurrScreen(UIScreen* c) {
 }
 
 void UITask::syncLockToHome() {
+  if (_locked && settings) static_cast<SettingsScreen*>(settings)->cancelPinEntry();
   // Lock/unlock switches the home screen's page to LOCK (or back)
   if (home) static_cast<HomeScreen*>(home)->setLocked(_locked);
 }
@@ -1099,6 +1168,17 @@ void UITask::syncLockToHome() {
 bool UITask::passwordLockEnabled() const {
   return _node_prefs && screenlock::isSet(*_node_prefs);
 }
+
+bool UITask::kidModeActive() const { return _core && _core->kidModeActive(); }
+bool UITask::kidBlock() {
+  if (!kidModeActive()) return false;
+  showKidLocked();
+  return true;
+}
+bool UITask::kidChannelAllowed(int ch_idx) const { return !_core || _core->kidChannelAllowed(ch_idx); }
+bool UITask::kidDmAllowed() const { return !_core || _core->kidDmAllowed(); }
+uint8_t UITask::kidAllowedChannel() const { return _core ? _core->kidAllowedChannel() : NodePrefs::NO_CHANNEL; }
+void UITask::showKidLocked() { showAlert(TR("Kid mode"), 1500); }
 
 void UITask::setNodeLockPassword(const char* plain) {
   if (_node_prefs) screenlock::set(*_node_prefs, plain, the_mesh.getRNG());
@@ -1114,19 +1194,22 @@ void UITask::beginUnlockPrompt() {
 }
 
 void UITask::endUnlockPrompt() {
+  if (!_unlock_kb) return;
   _unlock_kb = false;
   memset(_kb.buf, 0, sizeof(_kb.buf));   // the PIN
   if (_kb_held) {
     _kb_held->input_mode_hint = _kb.input_mode_hint;   // the keypad's mode may have changed meanwhile
     _kb_held->hide_keyboard_grid = _kb.hide_keyboard_grid;
     _kb_held->one_button = _kb.one_button;
+    _kb_held->four_button = _kb.four_button;
     _kb = *_kb_held;
     delete _kb_held;
     _kb_held = nullptr;
   } else {   // no room to hold it
+    _kb.clearPinBuffer();
     _kb.pin_mode = false;
-    _kb.len = 0;
-    _kb.cursor_pos = 0;
+    _kb.pin_kb_mask_enabled = false;
+    _kb.pin_allow_empty = false;
   }
 }
 
@@ -1140,7 +1223,10 @@ void UITask::handleUnlockKey(char c) {
   if (res == KeyboardWidget::DONE && _pin_tries.blocked()) {
     char msg[32];
     textfit::fmt(msg, sizeof(msg), TR("Wait %lu s"), (unsigned long)_pin_tries.secondsLeft());
-    showAlert(msg, 1200);
+    showAlert(msg, 1500);
+    _kb.clearPinBuffer();
+    _kb.markVisible();
+    _next_refresh = 0;
   } else if (res == KeyboardWidget::DONE) { // Process input on submit
     if (_node_prefs && screenlock::check(*_node_prefs, _kb.buf)) {
       // Match: Unlock
@@ -1156,13 +1242,9 @@ void UITask::handleUnlockKey(char c) {
       char msg[32];
       if (_pin_tries.miss()) textfit::fmt(msg, sizeof(msg), TR("Wait %lu s"), (unsigned long)(screenlock::PAUSE_MS / 1000));
       else textfit::fmt(msg, sizeof(msg), TR("Wrong PIN, %u left"), (unsigned)_pin_tries.left());
-      showAlert(msg, 1200);
-      _kb.len = 0;
-      _kb.buf[0] = '\0';
-      _kb.cursor_pos = 0;
-      _kb.page = _kb.row = _kb.col = 0;
-      _kb.strip_sel = 0;   // the lock's wheel back on 0
-      _kb.caps = _kb.caps_lock = false;
+      showAlert(msg, 1500);
+      _kb.clearPinBuffer();
+      _kb.markVisible();
       _next_refresh = 0;
     }
   } else if (res == KeyboardWidget::CANCELLED) {
@@ -1177,7 +1259,7 @@ void UITask::toggleLock() {
     return;
   }
   if (_locked) {
-    if (passwordLockEnabled()) { // Prompt for password
+    if (screenUnlockNeedsPin()) { // Prompt for password
       beginUnlockPrompt();
     } else {                     // ...or unlock instantly
       _locked = false;
@@ -1441,7 +1523,7 @@ void UITask::pollHallSensor() {
     digitalWrite(PIN_LED, LOW);   // same as the auto-off path -- one less thing lit under a closed cover
 #endif
   } else {   // cover opened
-    if (passwordLockEnabled()) { // Redirect flow to usual unlock prompt when password is enabled
+    if (screenUnlockNeedsPin()) { // Redirect flow to usual unlock prompt when password is enabled
       _locked = true;
       if (_display) _display->turnOn();
       beginUnlockPrompt();
@@ -1501,7 +1583,7 @@ void UITask::handleSimpsonKeypadKey(uint8_t key) {
       enqueueKey(KEY_RIGHT);
       break;
     case SIMPSON_KEY_ENTER:
-      enqueueKey((_unlock_kb || _kb.isVisible()) ? KEY_KB_ENTER : KEY_ENTER);
+      enqueueKey((_unlock_kb || _kb.isVisible()) ? (_kb.isPin() ? KEY_KB_PIN_ENTER : KEY_KB_ENTER) : KEY_ENTER);
       break;
     case SIMPSON_KEY_BLUETOOTH:
       if (!_unlock_kb) gotoBluetoothHomePage();
@@ -1514,7 +1596,9 @@ void UITask::handleSimpsonKeypadKey(uint8_t key) {
       break;
     case SIMPSON_KEY_BRIGHTNESS_UP:
     case SIMPSON_KEY_BRIGHTNESS_DOWN:
-      if (!_unlock_kb && _node_prefs) {
+      if (_unlock_kb) break;
+      if (kidModeActive()) { showKidLocked(); break; }
+      if (_node_prefs) {
         uint8_t& brightness = _node_prefs->display_brightness;
         if (key == SIMPSON_KEY_BRIGHTNESS_UP && brightness < 4) ++brightness;
         if (key == SIMPSON_KEY_BRIGHTNESS_DOWN && brightness > 0) --brightness;
@@ -1547,12 +1631,14 @@ void UITask::handleSimpsonKeypadKey(uint8_t key) {
           case SIMPSON_KEYPAD_ABC_UPPER:
             if (key == ',') {
               _kb.typePhysicalT9Cell(0, _simpson_keypad.mode() == SIMPSON_KEYPAD_ABC_UPPER);
+              if (_unlock_kb) _lock_wake_until = millis() + 5000;
             } else {
               static const char t9_keys[] = "ADGJMPTW";
               const char* found = strchr(t9_keys, (char)key);
               if (found) {
                 _kb.typePhysicalT9Cell((int)(found - t9_keys) + 1,
                   _simpson_keypad.mode() == SIMPSON_KEYPAD_ABC_UPPER);
+                if (_unlock_kb) _lock_wake_until = millis() + 5000;
               } else if (key == ' ') {
                 typeInput(' ');
               }
@@ -1597,7 +1683,15 @@ void UITask::pollInput() {
 #if FEAT_DISPLAY_ROTATION_SETTING && defined(JOYSTICK_UPRIGHT_ROTATION)
   if (_node_prefs) joy_rot += (JOYSTICK_UPRIGHT_ROTATION - _node_prefs->display_rotation) & 3;
 #endif
+#if UI_FOUR_BUTTONS
+  auto clearRemoteKeys = [&]() {
+    if (_remote_keys) { _remote_keys = false; _kb.one_button = !hasCardKB(); _next_refresh = 0; }
+  };
+#endif
   auto enterClick = [&]() {
+#if UI_FOUR_BUTTONS
+    clearRemoteKeys();
+#endif
     if (back_btn.isPressed() && !_unlock_kb) {
       // Enter clicked while Back is held — lock/unlock sequence
       if (_display && !_display->isOn()) {
@@ -1626,6 +1720,7 @@ void UITask::pollInput() {
       if (_display && _display->isOn() && !_locked && curr && !_kb.isVisible()
           && _kq_head == _kq_tail && curr->valueRow()) {
         checkDisplayOn(0);
+        if (kidBlock()) return;
         _ob_edit = true;
         _next_refresh = 0;
         return;
@@ -1635,6 +1730,9 @@ void UITask::pollInput() {
     }
   };
   int ev = user_btn.check();
+#if UI_FOUR_BUTTONS
+  if (ev != BUTTON_EVENT_NONE) clearRemoteKeys();
+#endif
 #ifdef UI_ENTER_DOUBLE_BACK
   // For a joystick without a reachable Back button: a double click on Enter goes
   // back. Multi-click delays a single Enter by the click window. Where text is
@@ -1659,8 +1757,16 @@ void UITask::pollInput() {
   // refresh replays as several CLICKs, queued here and applied before one
   // redraw (see enqueueKey / the dispatch at the end of loop()).
 #if UI_FOUR_BUTTONS
-  while (joystick_up.check() == BUTTON_EVENT_CLICK)   fourButtonStep(false);
-  while (joystick_down.check() == BUTTON_EVENT_CLICK) fourButtonStep(true);
+  while ((ev = joystick_up.check()) != BUTTON_EVENT_NONE) {
+    clearRemoteKeys();
+    if (ev == BUTTON_EVENT_CLICK) fourButtonStep(false);
+    else break;
+  }
+  while ((ev = joystick_down.check()) != BUTTON_EVENT_NONE) {
+    clearRemoteKeys();
+    if (ev == BUTTON_EVENT_CLICK) fourButtonStep(true);
+    else break;
+  }
 #elif UI_HAS_JOYSTICK_UPDOWN
   while (joystick_up.check() == BUTTON_EVENT_CLICK)
     enqueueKey(checkDisplayOn(rotateJoystickKey(KEY_UP, joy_rot)));
@@ -1695,9 +1801,16 @@ void UITask::pollInput() {
     _back_held_at = (millis() - 2) | 2;   // never 0 or 1, never ahead of millis(): ahead, the next pass read 3 s held
   } else if (_back_held_at != 1 && millis() - _back_held_at >= SOS_HOLD_MS) {
     _back_held_at = 1;
+#if UI_FOUR_BUTTONS
+    clearRemoteKeys();
+#endif
+    checkDisplayOn(0);
     onBackHeld();
   }
   ev = back_btn.check();
+#if UI_FOUR_BUTTONS
+  if (ev != BUTTON_EVENT_NONE) clearRemoteKeys();
+#endif
   if (ev == BUTTON_EVENT_CLICK) {
     if (_lock_seq_count > 0 || _lock_seq_used) {
       // Back released mid-sequence or after completing it — cancel/suppress
@@ -1726,12 +1839,14 @@ void UITask::pollInput() {
   const int back_ev = back_btn.check();
   if (back_ev == BUTTON_EVENT_CLICK) {
     _ob_used = true;
+    if (_remote_keys) { _remote_keys = false; _kb.one_button = !hasCardKB(); _next_refresh = 0; }
     if (_ob_edit) { _ob_edit = false; checkDisplayOn(0); _next_refresh = 0; }
-    else enqueueKey(checkDisplayOn(_locked && !_core->clock.canSnooze() ? KEY_STEP : KEY_CANCEL));
+    else enqueueKey(checkDisplayOn(_locked && !_unlock_kb && !_core->clock.canSnooze() ? KEY_STEP : KEY_CANCEL));
   } else if (back_ev == BUTTON_EVENT_LONG_PRESS && _display && _display->hasFrontlight()) {
     const bool was_on = _display->isOn();
     checkDisplayOn(0);
-    _display->setFrontlight(!was_on || !_display->frontlight());   // a dark screen wakes lit
+    if (kidModeActive()) showKidLocked();
+    else _display->setFrontlight(!was_on || !_display->frontlight());   // a dark screen wakes lit
   }
 #endif
 #elif defined(SIM_PLATFORM) && !defined(__EMSCRIPTEN__)
@@ -1818,10 +1933,18 @@ void UITask::pollInput() {
 #else
     if (k) {
       if (k == KEY_HOME) {
-        checkDisplayOn(k);   // wake/extend same as every other key here, even though Home has no nav action
+        char woke = checkDisplayOn(k);   // wake/extend same as every other key here, even though Home has no nav action
         #ifdef LILYGO_TECHO_LITE_KEYSHIELD
-        extern void techo_keyshield_backlight_toggle();
-        techo_keyshield_backlight_toggle();
+        if (woke && (!_locked || _unlock_kb)) {
+          if (_unlock_kb) _lock_wake_until = millis() + 5000;
+          if (kidModeActive()) showKidLocked();
+          else {
+            extern void techo_keyshield_backlight_toggle();
+            techo_keyshield_backlight_toggle();
+          }
+        }
+        #else
+        (void)woke;
         #endif
       } else {
         enqueueKey(checkDisplayOn(k));
@@ -1832,11 +1955,11 @@ void UITask::pollInput() {
 #endif
 #if defined(BACKLIGHT_BTN)
   if ((int32_t)(millis() - next_backlight_btn_check) >= 0) {
-    bool touch_state = digitalRead(PIN_BUTTON2);
+    const bool on = !kidModeActive() && !digitalRead(PIN_BUTTON2);
 #if defined(DISP_BACKLIGHT)
-    digitalWrite(DISP_BACKLIGHT, !touch_state);
+    digitalWrite(DISP_BACKLIGHT, on ? HIGH : LOW);
 #elif defined(EXP_PIN_BACKLIGHT)
-    expander.digitalWrite(EXP_PIN_BACKLIGHT, !touch_state);
+    expander.digitalWrite(EXP_PIN_BACKLIGHT, on ? HIGH : LOW);
 #endif
     next_backlight_btn_check = millis() + 300;
   }
@@ -1875,15 +1998,17 @@ void UITask::loop() {
   if (pleasewait::redrawn()) _next_refresh = 0;   // a long job had the screen
   if (_gps_search && !_core->gpsSearching()) {   // applyGpsState()'s search over
     _gps_search = false;
-    if (hasGPS()) applyGpsState(true, true);
+    if (!kidModeActive()) {
+      if (hasGPS()) applyGpsState(true, true);
 #ifdef BOARD_POWER_SWITCH
-    // A module wedged silent survives restarts and the wake-up pulse; only
-    // cutting its supply brought one back (#72).
-    else showAlert(TR("No GPS found. Power switch off, then on"), 4000);
+      // A module wedged silent survives restarts and the wake-up pulse; only
+      // cutting its supply brought one back (#72).
+      else showAlert(TR("No GPS found. Power switch off, then on"), 4000);
 #else
-    else showAlert(TR("No GPS found"), 2000);
+      else showAlert(TR("No GPS found"), 2000);
 #endif
-    _next_refresh = 0;
+      _next_refresh = 0;
+    }
   }
 #if defined(UI_PERF_L1) && defined(NRF52_PLATFORM)
   { static uint32_t start = millis();
@@ -1940,7 +2065,8 @@ void UITask::loop() {
     _display_was_on = on;
   }
   if (status_screen) ((StatusScreen*)status_screen)->sample();   // Status history lines, once a minute
-  _kb.one_button = oneButtonUi();   // the keyboard as the strip (KeyboardWidget::stripKey); not with a CardKB
+  _kb.one_button = stepUi() && !hasCardKB() && !_remote_keys;   // the keyboard as the strip (KeyboardWidget::stripKey); not with a CardKB
+  _kb.four_button = UI_FOUR_BUTTONS && !UI_ONE_BUTTON && !_ob_used;
   pollInput();
 
   // A ringing alarm/timer is dismissed by ANY key (with Snooze an alarm by Back,
@@ -1958,10 +2084,26 @@ void UITask::loop() {
     if (_locked) _lock_wake_until = millis() + 5000;
   }
 
+  auto compactPlainKey = [](char c) -> char {
+    switch (c) {
+      case KEY_KB_COMPACT_ENTER: return KEY_ENTER;
+      case KEY_KB_COMPACT_TAB:   return KEY_CONTEXT_MENU;
+      case KEY_KB_COMPACT_LEFT:  return KEY_LEFT;
+      case KEY_KB_COMPACT_UP:    return KEY_UP;
+      case KEY_KB_COMPACT_DOWN:  return KEY_DOWN;
+      case KEY_KB_COMPACT_RIGHT: return KEY_RIGHT;
+      default:                   return c;
+    }
+  };
+  auto isCompactArrow = [](char c) -> bool {
+    return c == KEY_KB_COMPACT_LEFT || c == KEY_KB_COMPACT_UP ||
+           c == KEY_KB_COMPACT_DOWN || c == KEY_KB_COMPACT_RIGHT;
+  };
+
   // Over everything else, locked or not.
   if (_kq_head != _kq_tail && sosViewOpen()) {
     char k;
-    while (sosViewOpen() && dequeueKey(k)) sosKey(k);
+    while (sosViewOpen() && dequeueKey(k)) sosKey(compactPlainKey(k));
     _kq_head = _kq_tail = 0;
     { uint32_t aoff = autoOffMillis(); if (aoff > 0) _auto_off = millis() + aoff; }
     _next_refresh = 0;
@@ -1969,16 +2111,48 @@ void UITask::loop() {
 
   if (_kq_head != _kq_tail) {
     if (_unlock_kb) {
-      // Lock-screen password keyboard: Consume every key press
+      // Lock-screen password keyboard: consume queued keystrokes while active
       char k;
-      while (dequeueKey(k)) handleUnlockKey(k);
+      while (_unlock_kb && dequeueKey(k)) {
+        if (isCompactArrow(k)) {
+          const char arrow = compactPlainKey(k);
+          if (_kb.inPlainState() && !_kb.isPin()) {
+            _kb.moveCursorDirect(arrow);
+            _lock_wake_until = millis() + 5000;
+            continue;
+          }
+          k = arrow;
+        } else if (k == KEY_KB_COMPACT_TAB) {
+          if (_kb.inPlainState() && !_kb.isPin()) {
+            _kb.openPlaceholders();
+            _lock_wake_until = millis() + 5000;
+            continue;
+          }
+          k = KEY_CONTEXT_MENU;
+        } else if (k == KEY_KB_COMPACT_ENTER) {
+          k = _kb.inPlainState() ? (_kb.isPin() ? KEY_KB_PIN_ENTER : KEY_KB_ENTER) : KEY_ENTER;
+        }
+        handleUnlockKey(k);
+      }
       _next_refresh = 0;  // redraw immediately after key press
     } else if (!_locked && curr) {
       // Apply the whole queued burst, then redraw once — N taps captured during
       // a blocking refresh become N navigation steps at the cost of one refresh.
       char k;
-      while (dequeueKey(k))
+      while (!_locked && !_unlock_kb && curr && dequeueKey(k)) {
+        if (keyIsFn(k) && !_kb.isVisible()) continue;
+        if (isCompactArrow(k)) {
+          const char arrow = compactPlainKey(k);
+          if (_kb.inPlainGridState() && !_kb.isPin()) { _kb.moveCursorDirect(arrow); continue; }
+          k = arrow;
+        } else if (k == KEY_KB_COMPACT_TAB) {
+          if (_kb.inPlainGridState() && !_kb.isPin()) { _kb.openPlaceholders(); continue; }
+          k = KEY_CONTEXT_MENU;
+        } else if (k == KEY_KB_COMPACT_ENTER) {
+          k = _kb.inPlainGridState() ? (_kb.isPin() ? KEY_KB_PIN_ENTER : KEY_KB_ENTER) : KEY_ENTER;
+        }
         curr->handleInput(k == KEY_STEP ? curr->stepKey() : k == KEY_STEP_BACK ? curr->stepBackKey() : k);
+      }
       { uint32_t aoff = autoOffMillis(); if (aoff > 0) _auto_off = millis() + aoff; }  // extend auto-off timer
       // Notes are timed by the TIMER1 IRQ (buzzer.cpp), so a redraw right after a
       // keypress can't clip one.
@@ -2006,7 +2180,9 @@ void UITask::loop() {
     const bool now = board.isExternalPowered();
     if (now != ext) { ext = now; _next_refresh = 0; } }
 
-  if (_display != NULL && _display->isOn()) {
+  if (_display == NULL || !_display->isOn()) {
+    _alert_drawn = false;
+  } else {
     setCardKBBackground(true);   // keep sampling the keyboard while the frame blocks
     setSoundBackground(true);    // and keep the buzzer's time
     // Lock-screen password prompt
@@ -2020,8 +2196,9 @@ void UITask::loop() {
         _badge_in_bar = false;
         _next_refresh = millis() + ((SosScreen*)sos_screen)->renderStatus(*_display);
         _display->endFrame();
+        if (_alert_drawn) onAlertCleared();
       }
-    } else if (_locked && !_unlock_kb && seenFor(_lock_wake_until)) {
+    } else if (_locked && !_unlock_kb && seenFor(_lock_wake_until) && !(_alert_drawn && home)) {
       _display->turnOff();
     } else if (_locked && _unlock_kb && refreshDue()) {
       // While the prompt is up the password keyboard replaces the lockscreen view
@@ -2030,12 +2207,15 @@ void UITask::loop() {
       _badge_in_bar = false;
       _kb.beginFrame();
       int delay_millis = _kb.render(*_display);
-      if (alertShowing()) renderAlertOverlay();   // "Wrong PIN", and a ringing alarm
+      const bool drew_alert = alertShowing();
+      const bool drew_banner = drew_alert && !_alert_badge;
+      if (drew_alert) renderAlertOverlay();   // "Wrong PIN", and a ringing alarm
       PERF_T1();
       _display->endFrame();
       PERF_T2();
       _next_refresh = millis() + delay_millis;
-      alertFrameCap();
+      if (drew_alert) scheduleAlertRefresh();
+      if (!drew_banner && _alert_drawn) onAlertCleared();
     } else if (_locked && refreshDue() && home) {
       PERF_T0();
       _display->startFrame();
@@ -2050,13 +2230,16 @@ void UITask::loop() {
       }
       // Alert overlay on top — without this a ringing alarm on a locked device
       // played its melody against a screen that never said what was ringing.
-      if (alertShowing()) {
+      const bool drew_alert = alertShowing();
+      const bool drew_banner = drew_alert && !_alert_badge;
+      if (drew_alert) {
         renderAlertOverlay();
-        alertFrameCap();
+        scheduleAlertRefresh();
       }
       PERF_T1();
       _display->endFrame();
       PERF_T2();
+      if (!drew_banner && _alert_drawn) onAlertCleared();
     } else if (!_locked && refreshDue() && curr) {
       PERF_T0();
       _display->startFrame();
@@ -2072,21 +2255,17 @@ void UITask::loop() {
       // full-screen text entry, not just message compose. Otherwise a message
       // arriving mid-typing blanks out the letter grid for 3s with no way to
       // see what's being typed.
-      if (alertShowing() && !_kb.isVisible()) {  // alert overlay on top of any (non-keyboard) screen
+      _next_refresh = millis() + delay_millis;
+      const bool drew_alert = alertShowing() && !_kb.isVisible();
+      const bool drew_banner = drew_alert && !_alert_badge;
+      if (drew_alert) {  // alert overlay on top of any (non-keyboard) screen
         renderAlertOverlay();
-        // Keep refreshing the underlying screen at its own cadence (capped at the
-        // alert's expiry) so layouts that settle over a frame — e.g. the message-
-        // history scrollbar reserve — don't stay stuck behind the alert. Unchanged
-        // frames are skipped by the display CRC, so e-ink isn't thrashed.
-        _next_refresh = millis() + delay_millis;
-        alertFrameCap();   // the slide or the blink, a frame at a time
-        if ((int32_t)(_next_refresh - _alert_expiry) > 0) _next_refresh = _alert_expiry;
-      } else {
-        _next_refresh = millis() + delay_millis;
+        scheduleAlertRefresh();
       }
       PERF_T1();
       _display->endFrame();
       PERF_T2();
+      if (!drew_banner && _alert_drawn) onAlertCleared();
     }
     setCardKBBackground(false);
     setSoundBackground(false);
@@ -2107,8 +2286,9 @@ void UITask::loop() {
       uint32_t aoff = autoOffMillis();
       _auto_off = millis() + (aoff > 0 ? aoff : AUTO_OFF_MILLIS);
     }
-    if (!_locked && autoOffMillis() > 0 && seenFor(_auto_off) && !isRinging() && !sosViewOpen()) {
+    if (!_locked && autoOffMillis() > 0 && seenFor(_auto_off) && !isRinging() && !sosViewOpen() && !(_alert_drawn && curr)) {
       _display->turnOff();
+      if (settings) static_cast<SettingsScreen*>(settings)->cancelPinEntry();
 #ifdef PIN_LED
       digitalWrite(PIN_LED, LOW);  // turn off status LED with display to save power
 #endif
@@ -2200,12 +2380,12 @@ void UITask::loop() {
   if (_sensors) {
     bool gps_needed_live =
         _core->trail.isRecording()
-        || (_node_prefs && _node_prefs->loc_share_enabled)
+        || _core->live_share.isActive()
         || _core->sos.gpsWanted()
 #if FEAT_ROUTES
         || _core->guide.active()
 #endif
-        || (_node_prefs && _node_prefs->locator_enabled && _node_prefs->locator_has_target)
+        || _core->locator.isActive()
         || curr == compass_screen
         || (curr == status_screen && ((StatusScreen*)status_screen)->wantsLiveGps())
         || (curr == nearby_screen && ((NearbyScreen*)nearby_screen)->isNavigating())
@@ -2260,6 +2440,7 @@ LiveTrackStore& UITask::liveTrack()   { return _core->live_share.track(); }
 // hand an MECP P05 message to the recipient picker so the user chooses where it
 // goes (no accidental broadcast to a default channel).
 void UITask::quickShareMyLocation() {
+  if (kidBlock()) return;
   int32_t lat, lon;
   if (!currentLocation(lat, lon)) { showAlert(TR("No GPS fix"), 1000); return; }
   if (_node_prefs && _node_prefs->loc_share_enabled && sendLocationShare(lat, lon)) {
@@ -2325,6 +2506,7 @@ char UITask::handleLongPress(char c) {
   c = checkDisplayOn(c);
   if (c == 0) return 0;
   if (millis() - ui_started_at < 8000) {   // long press in first 8 seconds since startup -> CLI/rescue
+    if (kidBlock()) return 0;
     the_mesh.enterCLIRescue();
     return 0;
   }
@@ -2358,7 +2540,7 @@ void UITask::pollOneButton() {
 void UITask::oneButtonGesture(OneButton::Gesture g) {
   if (g == OneButton::NONE) return;
   _ob_used = true;
-  if (_remote_keys) { _remote_keys = false; _next_refresh = 0; }   // the button again: its own UI
+  if (_remote_keys) { _remote_keys = false; _kb.one_button = !hasCardKB(); _next_refresh = 0; }   // the button again: its own UI
   if (g == OneButton::HOLD_SOS) { checkDisplayOn(0); onBackHeld(); return; }   // as Back held on a joystick board
   if (_core->clock.canSnooze()) {   // locked or in an edit too
     enqueueKey(checkDisplayOn(g == OneButton::CLICK ? KEY_STEP : KEY_CANCEL));
@@ -2396,8 +2578,11 @@ void UITask::oneButtonGesture(OneButton::Gesture g) {
     case OneButton::DOUBLE: enqueueKey(checkDisplayOn(KEY_CANCEL)); break;
     case OneButton::LONG: {
       const char c = checkDisplayOn(KEY_ENTER);
-      if (c && curr && _kq_head == _kq_tail && !_kb.isVisible() && curr->valueRow()) { _ob_edit = true; _next_refresh = 0; }
-      else enqueueKey(c);
+      if (c && curr && _kq_head == _kq_tail && !_kb.isVisible() && curr->valueRow()) {
+        if (!kidBlock()) { _ob_edit = true; _next_refresh = 0; }
+      } else {
+        enqueueKey(c);
+      }
       break;
     }
     default: enqueueKey(handleLongPress(KEY_ENTER)); break;   // very long: the context menu (CLI rescue at boot)
@@ -2409,6 +2594,7 @@ void UITask::oneButtonGesture(OneButton::Gesture g) {
 // keyboard or PIN pad as on the one-button strip, otherwise the screen's own
 // next step (stepKey()) or its step back (stepBackKey()).
 void UITask::fourButtonStep(bool fwd) {
+  if (_remote_keys) { _remote_keys = false; _kb.one_button = !hasCardKB(); }
   const UIScreen::EditMode em = _kb.isVisible() || _unlock_kb ? UIScreen::EDIT_DIGITS
                    : curr ? curr->editMode() : UIScreen::EDIT_NONE;
   char k;
@@ -2443,6 +2629,7 @@ char UITask::handleDoubleClick(char c) {
 
 char UITask::handleTripleClick(char c) {
   checkDisplayOn(c);
+  if (kidBlock()) return 0;
   toggleBuzzer();
   return 0;
 }
@@ -2752,6 +2939,10 @@ static uint16_t cliPageMask(uint8_t bit) {
 static bool homePagesCli(NodePrefs* p, const char* cmd, char* reply, int n) {
   const bool set = !strncmp(cmd, "set pages", 9) && (!cmd[9] || cmd[9] == ' ');
   if (!set && strcmp(cmd, "pages") && strcmp(cmd, "get pages")) return false;
+  if (set && the_mesh.cliIsRemote()) {
+    snprintf(reply, n, "Error, only over USB or Bluetooth");
+    return true;
+  }
   uint8_t order[CLI_PAGE_N];
   int cnt = 0;
   auto have = [&](uint8_t b) { for (int i = 0; i < cnt; i++) if (order[i] == b) return true; return false; };
@@ -2850,9 +3041,45 @@ bool UITask::cliCommand(const char* command, char* reply, int n) {
 #endif
   if (remoteInput(command, reply, n)) return true;
   if (_node_prefs && homePagesCli(_node_prefs, command, reply, n)) { _next_refresh = 0; return true; }
+  const bool kid_before = kidModeActive();
+  const uint8_t kid_ch_before = _core->kidAllowedChannel();
+  uint8_t pin_hash_before[NodePrefs::LOCK_HASH_LEN] = {};
+  uint8_t pin_salt_before[NodePrefs::LOCK_SALT_LEN] = {};
+  if (_node_prefs) {
+    memcpy(pin_hash_before, _node_prefs->lock_screen_password, sizeof(pin_hash_before));
+    memcpy(pin_salt_before, _node_prefs->lock_screen_password_salt, sizeof(pin_salt_before));
+  }
   if (!settingscli::handle(*_core, command, reply, n)) return false;
+  const bool pin_changed = _node_prefs &&
+      (memcmp(pin_hash_before, _node_prefs->lock_screen_password, sizeof(pin_hash_before)) != 0 ||
+       memcmp(pin_salt_before, _node_prefs->lock_screen_password_salt, sizeof(pin_salt_before)) != 0);
+  if ((!screenUnlockNeedsPin() || pin_changed) && _unlock_kb) cancelUnlockPrompt();
+  if (kidModeActive() && (!kid_before || kid_ch_before != _core->kidAllowedChannel())) {
+    cancelUnlockPrompt();
+    closeSosView();
+    clearAlert();
+    if (settings) static_cast<SettingsScreen*>(settings)->cancelPinEntry();
+    gotoHomeScreen();
+  } else if ((kid_before && !kidModeActive()) || pin_changed) {
+    if (settings) static_cast<SettingsScreen*>(settings)->cancelPinEntry();
+    if (kid_before && !kidModeActive()) {
+      if (curr == messages_screen) static_cast<MessagesScreen*>(messages_screen)->refreshAfterKidOff();
+      else if (curr == nearby_screen) static_cast<NearbyScreen*>(nearby_screen)->refreshAfterKidOff();
+    }
+  }
   _next_refresh = 0;   // a screen showing the value draws it anew
   return true;
+}
+
+void UITask::onChannelRemoved(uint8_t channel_idx) {
+  if (kidModeActive() && (kidAllowedChannel() == NodePrefs::NO_CHANNEL || isViewingChannel(channel_idx))) {
+    cancelUnlockPrompt();
+    closeSosView();
+    clearAlert();
+    if (settings) static_cast<SettingsScreen*>(settings)->cancelPinEntry();
+    gotoHomeScreen();
+  }
+  _next_refresh = 0;
 }
 
 // The device driven from the configurator's live view (or the console): the
@@ -2866,8 +3093,13 @@ bool UITask::cliCommand(const char* command, char* reply, int n) {
 //   btn <click|double|long|hold>   the one button's gestures (a one-button UI
 //           only: on another, a gesture would turn it into one)
 bool UITask::remoteInput(const char* cmd, char* reply, int n) {
-  if (!strcmp(cmd, "input")) { snprintf(reply, n, "> keys"); return true; }
-  if (!strncmp(cmd, "btn ", 4)) {
+  const bool is_input = !strcmp(cmd, "input");
+  const bool is_btn   = !strncmp(cmd, "btn ", 4);
+  const bool is_key   = !strncmp(cmd, "key ", 4);
+  if (!is_input && !is_btn && !is_key) return false;
+  if (the_mesh.cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
+  if (is_input) { snprintf(reply, n, "> keys"); return true; }
+  if (is_btn) {
     static const struct { const char* name; OneButton::Gesture g; } G[] = {
       { "click", OneButton::CLICK }, { "double", OneButton::DOUBLE }, { "long", OneButton::LONG }, { "hold", OneButton::VERY_LONG },
     };
@@ -2881,7 +3113,7 @@ bool UITask::remoteInput(const char* cmd, char* reply, int n) {
     snprintf(reply, n, "Error, btn click/double/long/hold");
     return true;
   }
-  if (!strncmp(cmd, "key ", 4)) {
+  if (is_key) {
     static const struct { const char* name; char key; } KEYS[] = {
       { "up", (char)KEY_UP }, { "down", (char)KEY_DOWN }, { "left", (char)KEY_LEFT }, { "right", (char)KEY_RIGHT },
       { "enter", (char)KEY_ENTER }, { "cancel", (char)KEY_CANCEL }, { "next", (char)KEY_NEXT },
@@ -2894,7 +3126,7 @@ bool UITask::remoteInput(const char* cmd, char* reply, int n) {
     const bool hold = sp && !strcmp(sp + 1, "long");
     for (const auto& k : KEYS) {
       if ((int)strlen(k.name) != len || strncmp(k.name, a, len)) continue;
-      if (!_remote_keys && (UI_ONE_BUTTON || _ob_used)) { _remote_keys = true; _ob_edit = false; _next_refresh = 0; }
+      if (!_remote_keys && stepUi()) { _remote_keys = true; _ob_edit = false; _next_refresh = 0; }
       enqueueKey(hold ? handleLongPress(k.key) : checkDisplayOn(k.key));
       snprintf(reply, n, "OK");
       return true;
@@ -3071,3 +3303,16 @@ void UITask::cycleBuzzerMode() {
   _next_refresh = 0;
 #endif
 }
+
+#if defined(SIM_PLATFORM)
+void UITask::simBeginBlePinEntry() {
+  if (!settings) return;
+  setCurrScreen(settings);
+  static_cast<SettingsScreen*>(settings)->beginBlePinEntry();
+}
+bool UITask::simEditingBlePin() const {
+  return settings && static_cast<SettingsScreen*>(settings)->editingBlePin();
+}
+extern "C" uint8_t sim_bot_ch_slot() { return botcfg::s_ch_slot; }
+extern "C" void sim_bot_set_slot(uint8_t s) { botcfg::s_ch_slot = s; }
+#endif

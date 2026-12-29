@@ -6,6 +6,7 @@
 #include "ui-core/BotCommands.h"
 #include "ui-core/CalendarMath.h"   // scanInts: the CLI's typed date and time
 #include "ui-core/ScreenLock.h"     // the identity key's backup asks the screen's PIN
+#include "ui-core/KidMode.h"
 #include <mecp_text.h>   // GeoUtils.h reads MECP; named in a .cpp so the library finder links lib/mecp
 #include "GeoUtils.h"
 #include "Features.h"
@@ -479,6 +480,7 @@ uint8_t MyMesh::getAutoAddMaxHops() const {
 }
 
 void MyMesh::onContactOverwrite(const uint8_t* pub_key) {
+  stopConnectionForce(pub_key);
   _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE);   // its saved advert
   if (_listener) _listener->onContactRemoved(pub_key); // same cleanup as an explicit CMD_REMOVE_CONTACT
   if (_serial && _serial->isConnected()) {
@@ -578,6 +580,23 @@ int MyMesh::advertHops(const uint8_t* pub_key) const {
     if (advert_paths[i].recv_timestamp && memcmp(advert_paths[i].pub_key, pub_key, PUB_KEY_SIZE) == 0)
       return advert_paths[i].hops();
   return -1;
+}
+
+uint32_t MyMesh::advertRecvTime(const uint8_t* pub_key) const {
+  for (int i = 0; i < ADVERT_PATH_TABLE_SIZE; i++)
+    if (advert_paths[i].recv_timestamp && memcmp(advert_paths[i].pub_key, pub_key, PUB_KEY_SIZE) == 0)
+      return advert_paths[i].recv_timestamp;
+  return 0;
+}
+
+uint32_t MyMesh::contactLastModForUi(const ContactInfo& ci) const {
+  if (!kidmode::active(&_prefs)) return ci.lastmod;
+  const uint32_t adv = advertRecvTime(ci.id.pub_key);
+  return adv ? adv : ci.last_advert_timestamp;
+}
+
+uint8_t MyMesh::contactOutPathForUi(const ContactInfo& ci) const {
+  return kidmode::active(&_prefs) ? OUT_PATH_UNKNOWN : ci.out_path_len;
 }
 
 void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
@@ -817,6 +836,19 @@ bool MyMesh::isOpenChannel(const ChannelDetails& ch) const {
 // `known`: from a contact, a room or a channel not open to anyone; `fresh`:
 // sent now, not a post a room had kept. Whether it rings is SOS > Receive's;
 // Off, it's a message like any other.
+static bool isAllZero(const uint8_t* buf, size_t n);
+
+static bool kidChannelAllowedOnMesh(MyMesh& m, int idx) {
+  const NodePrefs* p = m.getNodePrefs();
+  if (!kidmode::active(p)) return idx >= 0;
+  ChannelDetails ch;
+  const bool ok = p->kid_channel_idx < MAX_GROUP_CHANNELS &&
+                  m.getChannel(p->kid_channel_idx, ch) &&
+                  ch.name[0] != '\0' && !isAllZero(ch.channel.secret, sizeof(ch.channel.secret)) &&
+                  kidmode::secretMatches(p, ch.channel.secret);
+  return kidmode::channelAllowed(p, idx, ok);
+}
+
 void MyMesh::noteSos(const uint8_t* pub_key, const char* name, const char* body, bool verified, bool known, bool fresh) {
   int32_t lat, lon;
   if (!_listener || _prefs.sos_receive == NodePrefs::SOS_RX_OFF) return;
@@ -832,11 +864,13 @@ void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t 
   queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, text);
 
   // Live position share: a verified DM, so key the track by the sender's pubkey.
-  int32_t loc_lat, loc_lon;
-  if (_listener && geo::parseLocShare(text, loc_lat, loc_lon)) {
-    _listener->onSharedLocation(from.id.pub_key, from.name, loc_lat, loc_lon, sender_timestamp, true);
-  } else {
-    noteSos(from.id.pub_key, from.name, text, true, true);
+  if (kidmode::dmAllowed(&_prefs)) {
+    int32_t loc_lat, loc_lon;
+    if (_listener && geo::parseLocShare(text, loc_lat, loc_lon)) {
+      _listener->onSharedLocation(from.id.pub_key, from.name, loc_lat, loc_lon, sender_timestamp, true);
+    } else {
+      noteSos(from.id.pub_key, from.name, text, true, true);
+    }
   }
 
   // hop count of the received message. getPathHashCount() (low 6 bits of path_len)
@@ -892,16 +926,18 @@ void MyMesh::onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uin
   // post's author is the signed sender_prefix, not the room server `from`, so
   // resolve that 4-byte prefix to a contact name and track by name. Unverified:
   // we only hold a 4-byte prefix here, not the full pubkey LiveTrack keys on.
-  int32_t loc_lat, loc_lon;
-  if (_listener && geo::parseLocShare(text, loc_lat, loc_lon)) {
-    ContactInfo* sc = sender_prefix ? lookupContactByPubKey(sender_prefix, 4) : nullptr;
-    const char* who = (sc && sc->name[0]) ? sc->name : from.name;
-    _listener->onSharedLocation(nullptr, who, loc_lat, loc_lon, sender_timestamp, false);
-  } else {
-    ContactInfo* sc = sender_prefix ? lookupContactByPubKey(sender_prefix, 4) : nullptr;
-    // A login brings the posts missed, however old: those don't ring.
-    const bool fresh = sender_timestamp + 3600 >= getRTCClock()->getCurrentTime();
-    noteSos(nullptr, (sc && sc->name[0]) ? sc->name : from.name, text, false, true, fresh);
+  if (kidmode::dmAllowed(&_prefs)) {
+    int32_t loc_lat, loc_lon;
+    if (_listener && geo::parseLocShare(text, loc_lat, loc_lon)) {
+      ContactInfo* sc = sender_prefix ? lookupContactByPubKey(sender_prefix, 4) : nullptr;
+      const char* who = (sc && sc->name[0]) ? sc->name : from.name;
+      _listener->onSharedLocation(nullptr, who, loc_lat, loc_lon, sender_timestamp, false);
+    } else {
+      ContactInfo* sc = sender_prefix ? lookupContactByPubKey(sender_prefix, 4) : nullptr;
+      // A login brings the posts missed, however old: those don't ring.
+      const bool fresh = sender_timestamp + 3600 >= getRTCClock()->getCurrentTime();
+      noteSos(nullptr, (sc && sc->name[0]) ? sc->name : from.name, text, false, true, fresh);
+    }
   }
 
   // Room-server auto-reply bot — only ever fires for the room server contact
@@ -975,18 +1011,20 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   // unsigned "name: msg" prefix (no pubkey), so track it by name — best-effort
   // and unverified. parseLocShare requires an explicit [LOC] tag, so ordinary
   // chatter is ignored.
-  int32_t loc_lat, loc_lon;
-  if (_listener && geo::parseLocShare(text, loc_lat, loc_lon)) {
-    char sender[32];
-    const char* msg;
-    botChannelSenderSplit(text, sender, sizeof(sender), &msg);
-    _listener->onSharedLocation(nullptr, sender, loc_lat, loc_lon, timestamp, false);
-  } else {
-    char sender[32];
-    const char* msg;
-    botChannelSenderSplit(text, sender, sizeof(sender), &msg);
-    ChannelDetails cd;
-    noteSos(nullptr, sender, msg, false, getChannel(channel_idx, cd) && !isOpenChannel(cd));
+  if (kidChannelAllowedOnMesh(*this, channel_idx)) {
+    int32_t loc_lat, loc_lon;
+    if (_listener && geo::parseLocShare(text, loc_lat, loc_lon)) {
+      char sender[32];
+      const char* msg;
+      botChannelSenderSplit(text, sender, sizeof(sender), &msg);
+      _listener->onSharedLocation(nullptr, sender, loc_lat, loc_lon, timestamp, false);
+    } else {
+      char sender[32];
+      const char* msg;
+      botChannelSenderSplit(text, sender, sizeof(sender), &msg);
+      ChannelDetails cd;
+      noteSos(nullptr, sender, msg, false, getChannel(channel_idx, cd) && !isOpenChannel(cd));
+    }
   }
 
   // hop count for !hops (see onMessageRecv); not the wire path_len above.
@@ -1046,6 +1084,7 @@ void MyMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *
 
 uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data,
                                  uint8_t len, uint8_t *reply) {
+  if (!kidmode::dmAllowed(&_prefs)) return 0;
   if (data[0] == REQ_TYPE_GET_TELEMETRY_DATA) {
     uint8_t permissions = 0;
     uint8_t cp = contact.flags >> 1; // LSB used as 'favourite' bit (so only use upper bits)
@@ -1159,7 +1198,7 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
       success = true;
     } else if (data[4] == RESP_SERVER_LOGIN_OK) { // new login response
       uint16_t keep_alive_secs = ((uint16_t)data[5]) * 16;
-      if (keep_alive_secs > 0) {
+      if (keep_alive_secs > 0 && kidmode::dmAllowed(&_prefs)) {
         startConnection(contact, keep_alive_secs);
       }
       success = true;
@@ -1256,6 +1295,7 @@ bool MyMesh::sendUiRequest(const uint8_t* pub_key, uint8_t req_type, AnswerCallb
 }
 
 bool MyMesh::sendUiRequest(const uint8_t* pub_key, const uint8_t* body, uint8_t len, AnswerCallback cb, uint32_t* est_timeout) {
+  if (!kidmode::dmAllowed(&_prefs)) return false;
   ContactInfo* recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
   if (!recipient) return false;
   uint32_t tag, est;
@@ -1268,6 +1308,7 @@ bool MyMesh::sendUiRequest(const uint8_t* pub_key, const uint8_t* body, uint8_t 
 }
 
 uint32_t MyMesh::sendPathDiscovery(const uint8_t* pub_key, DiscoverCallback cb, uint32_t* est_timeout) {
+  if (!kidmode::dmAllowed(&_prefs)) return 0;
   ContactInfo* recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
   if (!recipient) return 0;
   uint32_t tag, est;
@@ -1341,6 +1382,9 @@ bool MyMesh::onContactPathRecv(ContactInfo& contact, uint8_t* in_path, uint8_t i
     contact.out_path_len = held_len;
     contact.lastmod = held_mod;
     memcpy(contact.out_path, held, sizeof(held));
+  } else if (kidmode::active(&_prefs)) {
+    // Do not let blocked DM/room path traffic bump lastmod while Kid mode is active.
+    contact.lastmod = held_mod;
   }
   // A flood DM's ACK comes back folded into the return path, which the base
   // class matches without going through onAckRecv() -- so the UI's delivery
@@ -1709,6 +1753,9 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _prefs.batt_learn = 1;        // learn the cell's curve from a run down to the shutdown (ui-core/BattLearn.h)
   _prefs.signal_show = 1;       // the status bar's signal bars
   _prefs.map_view = 0;          // maps fit everything in
+  _prefs.kid_mode = 0;
+  _prefs.kid_channel_idx = NodePrefs::NO_CHANNEL;
+  _prefs.kid_channel_hash = 0;
   //_prefs.rx_delay_base = 10.0f;  enable once new algo fixed
   _prefs.client_repeat = 0;
   // 0 dB is a real threshold, so "off" is its own sentinel.
@@ -1817,12 +1864,31 @@ void MyMesh::begin() {
   if (!_store->loadChannels(this)) {
     addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure Andy's public channel
   }
-  // A pick of a slot with no channel (removed under an older firmware, which
-  // kept the number): none, or the next channel put there would be picked.
-  for (uint8_t* idx : { &_prefs.bot_channel_idx, &_prefs.bot_ch2_idx, &_prefs.loc_share_channel_idx }) {
+  bool cleaned = false;
+  auto clearChanRef = [&](uint8_t* idx) {
+    if (*idx != NodePrefs::NO_CHANNEL) { *idx = NodePrefs::NO_CHANNEL; cleaned = true; }
+    if (idx == &_prefs.bot_channel_idx && _prefs.bot_channel_enabled) { _prefs.bot_channel_enabled = 0; cleaned = true; }
+    if (idx == &_prefs.bot_ch2_idx && _prefs.bot_ch2_enabled) { _prefs.bot_ch2_enabled = 0; cleaned = true; }
+    if (idx == &_prefs.loc_share_channel_idx && _prefs.loc_share_target_type == 0 && _prefs.loc_share_enabled) {
+      _prefs.loc_share_enabled = 0; cleaned = true;
+    }
+    if (idx == &_prefs.kid_channel_idx && _prefs.kid_channel_hash != 0) { _prefs.kid_channel_hash = 0; cleaned = true; }
+  };
+  // A pick of a slot with no channel (removed under an older firmware, or a
+  // missing/reset /channels3 leaving only seeded Public in slot 0), or a Kid
+  // channel whose secret no longer matches its persisted fingerprint: none,
+  // or the next channel put there (or seeded Public) would be picked.
+  for (uint8_t* idx : { &_prefs.bot_channel_idx, &_prefs.bot_ch2_idx, &_prefs.loc_share_channel_idx, &_prefs.kid_channel_idx }) {
     ChannelDetails ch;
-    if (!getChannel(*idx, ch) || !ch.name[0]) *idx = NodePrefs::NO_CHANNEL;
+    const bool valid = *idx != NodePrefs::NO_CHANNEL &&
+                       getChannel(*idx, ch) && ch.name[0] &&
+                       !isAllZero(ch.channel.secret, sizeof(ch.channel.secret)) &&
+                       (idx != &_prefs.kid_channel_idx || kidmode::secretMatches(&_prefs, ch.channel.secret));
+    if (!valid) {
+      clearChanRef(idx);
+    }
   }
+  if (cleaned) savePrefs();
 
   applyRepeaterRadio();   // companion params, or the repeater profile if relaying with one set
   applyApc();                                         // sets TX power to the ceiling and arms APC if enabled
@@ -1893,13 +1959,40 @@ static bool isAllZero(const uint8_t* buf, size_t n) {
 // Channels add/edit/delete UI (ChannelsView) -- one place computing "was this
 // a delete" so the two callers can't drift on the cleanup step.
 bool MyMesh::setChannelLocal(uint8_t idx, const ChannelDetails& ch) {
-  if (!setChannel(idx, ch)) return false;
+  ChannelDetails old_ch;
+  const bool had_old = getChannel(idx, old_ch) && old_ch.name[0] != '\0' &&
+                       !isAllZero(old_ch.channel.secret, sizeof(old_ch.channel.secret));
+  ChannelDetails clean = ch;
+  const bool cleared = !clean.name[0] || isAllZero(clean.channel.secret, sizeof(clean.channel.secret));
+  if (cleared) memset(&clean, 0, sizeof(clean));
+  if (!setChannel(idx, clean)) return false;
   saveChannels();
-  // An all-zero secret is this codebase's "empty slot" sentinel (same check
-  // loadChannels()/saveChannels() use) -- drop anything that referenced it by
-  // index, the same way onContactRemoved() does for contacts.
-  if (_listener && isAllZero(ch.channel.secret, sizeof(ch.channel.secret)))
-    _listener->onChannelRemoved(idx);
+  // Drop index-keyed prefs (including kid_channel_idx) when a slot is cleared
+  // or overwritten with a different channel secret, keeping Kid mode fail-closed.
+  const bool secret_changed = had_old && !cleared &&
+                              memcmp(old_ch.channel.secret, clean.channel.secret, sizeof(clean.channel.secret)) != 0;
+  if (cleared || secret_changed) {
+    // Also clean index-keyed prefs here directly so headless builds (_listener == nullptr)
+    // still fail closed when a channel slot is cleared or overwritten with a new secret.
+    bool prefs_changed = false;
+    for (int s = 0; s < NodePrefs::BOT_CH_SLOTS; s++) {
+      NodePrefs::BotCh b = _prefs.botCh(s);
+      if (*b.idx == idx) { *b.enabled = 0; *b.idx = NodePrefs::NO_CHANNEL; prefs_changed = true; }
+    }
+    if (_prefs.loc_share_channel_idx == idx) {
+      if (_prefs.loc_share_target_type == 0) _prefs.loc_share_enabled = 0;
+      _prefs.loc_share_channel_idx = NodePrefs::NO_CHANNEL;
+      prefs_changed = true;
+    }
+    if (_prefs.kid_channel_idx == idx) {
+      _prefs.kid_channel_idx = NodePrefs::NO_CHANNEL;
+      _prefs.kid_channel_hash = 0;
+      prefs_changed = true;
+    }
+    if (prefs_changed) savePrefs();
+    cancelBlockedLocFix();
+    if (_listener) _listener->onChannelRemoved(idx);
+  }
   return true;
 }
 
@@ -2629,7 +2722,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     }
   } else if (cmd_frame[0] == CMD_LOGOUT && len >= 1 + PUB_KEY_SIZE) {
     uint8_t *pub_key = &cmd_frame[1];
-    stopConnection(pub_key);
+    stopConnectionForce(pub_key);
     writeOKFrame();
   } else if (cmd_frame[0] == CMD_GET_CHANNEL && len >= 2) {
     uint8_t channel_idx = cmd_frame[1];
@@ -2957,6 +3050,12 @@ void MyMesh::handleCmdFrame(size_t len) {
     }
     _serial->writeFrame(out_frame, i);
   } else if (cmd_frame[0] == CMD_RUN_CLI_COMMAND && len >= 3) {   // v14+, MyMeshCli.h
+    if (memchr(&cmd_frame[1], 0, len - 1) != nullptr) {
+      out_frame[0] = RESP_CODE_CLI_REPLY;
+      snprintf((char*)&out_frame[1], MAX_FRAME_SIZE - 1, "Error, invalid character");
+      _serial->writeFrame(out_frame, 1 + strlen((char*)&out_frame[1]));
+      return;
+    }
     char text[MAX_FRAME_SIZE + 1];
     memcpy(text, &cmd_frame[1], len - 1);
     text[len - 1] = 0;

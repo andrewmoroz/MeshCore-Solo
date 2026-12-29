@@ -709,6 +709,7 @@ static const int BAR_H = 44;   // target bar along the bottom of the Navigation 
 static lv_obj_t* s_scale_pill = nullptr;   // the bottom-left pill (credit, scale, zoom): moves up over a bar
 static bool s_ready = false;               // the map is built: a bar coming or going lays it out again
 static lv_obj_t* s_tools_list = nullptr;   // Map tools' list while it's up
+static lv_obj_t* s_targets_list = nullptr; // Places (targets) popup list while it's up
 static int32_t s_tools_y = 0;              // where it was scrolled, leaving for a page of options
 // Navigation targets as one int (event user data): type << 8 | index.
 enum : uint8_t { T_CLEAR, T_WAYPOINT, T_TRAILSTART, T_LIVE };
@@ -838,9 +839,10 @@ void UITask::perfMap(bool reset) {
 }
 #endif
 
-void UITask::openMap(bool nav) {
+void UITask::openMap(bool nav, bool route_pick) {
   // One map everywhere (trail, target, tools); from Nodes it adds the nodes.
   _map_nodes = !nav;
+  _route_pick = route_pick;
   _route_show = false;   // a message's route is shown by its own way in (messageAction)
   _core->hop_route.close();
   _core->flow.replayStop();   // a Play all left running last time
@@ -865,7 +867,7 @@ void UITask::showMap(bool frame) {
     _map_cy = mapview::latToTileY(la, z);
   }
   buildMap();
-  if (frame && _prefs && _prefs->locator_has_target) navFrameTarget();   // show where we're going
+  if (frame && _core->locator.hasVisibleTarget()) navFrameTarget();   // show where we're going
 }
 
 void UITask::buildMap() {
@@ -1082,7 +1084,7 @@ void UITask::layoutMap() {
       bool stand_in = false;
       if (s && !s->present) {   // none at this zoom: magnify a coarser one
         missing++;
-        mapview::s_dl.liveRequest(_map_z, wx, ty);   // online: fetch it (no-op when live tiles are off)
+        if (!kidModeActive()) mapview::s_dl.liveRequest(_map_z, wx, ty);   // online: fetch it (no-op when live tiles are off)
         int wz, ax, ay;
         show = mapview::ancestorFor(_map_z, wx, ty, k, wz, ax, ay);
         if (!show && wz >= 0) _map_pending = true;
@@ -1726,6 +1728,7 @@ void UITask::routeShowDone() {
 }
 
 void UITask::routeMapUndo() {
+  if (kidBlock()) return;
   _core->route.removeLast();
   routeMapRefresh();
 }
@@ -1826,6 +1829,7 @@ void UITask::mapShowWorld(double wx, double wy, int z, double bias) {
 // frame to pick a new area (MapAreas.h), which sets the zoom range and shows
 // the size.
 void UITask::mapDownloadPopup() {
+  if (kidBlock()) return;
   if (_dl_overlay) return;
   mapview::TileArea job;
   if (!mapview::s_dl.active() && !mapview::s_dl.savedJob(job)) { areaSelectBegin(); return; }
@@ -1946,23 +1950,31 @@ void UITask::refreshDownloadPopup() {
 }
 
 void UITask::mapDownloadStart() {
+  if (kidBlock()) return;
   if (mapview::s_dl.active()) { mapDownloadStop(); return; }
   areaSelectBegin();   // a new area: picked with the frame
 }
 
 void UITask::mapDownloadResume() {
+  if (kidBlock()) return;
   mapview::TileArea a;
   if (mapview::s_dl.active() || !mapview::s_dl.savedJob(a)) return;
   char ssid[33], pass[65];
   if (!lvport::wifiAllowed()) { showToast(TR("WiFi is off - Settings > WiFi")); return; }
+  if (wifiInUse()) { showToast(TR("WiFi busy (a download or an update) - try later")); return; }
   if (!lvport::loadWifi(ssid, sizeof(ssid), pass, sizeof(pass))) { showToast(TR("Pick a WiFi network first - Settings > WiFi"), 3000); return; }
   if (!lvport::mountStorage()) { showToast(TR("No SD card")); return; }
   crashlog::note("tiles download");
-  if (!mapview::s_dl.resume(ssid, pass)) { showToast(mapview::s_dl.message()); return; }
+  _wifi_claiming = true;
+  wifiPreemptPassive();
+  const bool ok = mapview::s_dl.resume(ssid, pass);
+  _wifi_claiming = false;
+  if (!ok) { wifiReleaseIfIdle(); showToast(mapview::s_dl.message()); return; }
   refreshDownloadPopup();
 }
 
 void UITask::mapDownloadDiscard() {
+  if (kidBlock()) return;
   mapview::s_dl.discardJob();
   refreshDownloadPopup();
 }
@@ -1974,17 +1986,50 @@ void UITask::mapDownloadStop() {
 
 static mapview::TileArea s_job_tmp;
 
+void UITask::mapInitNetRelease() {
+  mapview::s_dl.setNetRelease([]() { if (s_ui) s_ui->wifiReleaseIfIdle(); });
+  mapview::s_dl.setWifiBusy([]() { return s_ui && (s_ui->wifiInUse() || s_ui->wifiClockJoining()); });
+}
+
 // Live tiles on while the map is open: WiFi allowed, a network saved, a card in.
 void UITask::mapLiveBegin() {
   _map_left_ms = 0;
-  char ssid[33], pass[65];
-  if (!lvport::liveTiles() || !lvport::wifiAllowed() || !lvport::mountStorage()) { mapview::s_dl.liveEnd(); return; }
-  if (!lvport::loadWifi(ssid, sizeof(ssid), pass, sizeof(pass))) return;
+  char ssid[33] = "", pass[65] = "";
+  if (kidModeActive() || !lvport::liveTiles() || !lvport::wifiAllowed() || !lvport::mountStorage() ||
+      !lvport::loadWifi(ssid, sizeof(ssid), pass, sizeof(pass))) {
+    memset(pass, 0, sizeof(pass));
+    _map_live_paused = false;
+    mapview::s_dl.liveEnd();
+    return;
+  }
+  if (_asleep || locked() || wifiInUse()) {
+    memset(pass, 0, sizeof(pass));
+    _map_live_paused = true;
+    mapview::s_dl.liveEnd();
+    return;
+  }
+  _map_live_paused = false;
   mapview::s_dl.liveBegin(ssid, pass);
+  memset(pass, 0, sizeof(pass));
+}
+
+// Drop cached live-tile WiFi credentials after saved networks change, then
+// re-arm from the updated saved list if currently on SCR_MAP (or defer until awake & unlocked).
+void UITask::syncLiveWifi() {
+  mapview::s_dl.liveEnd();
+  if (lvport::wifiSavedCount() == 0) {
+    stopAllWifiUsers();
+    return;
+  }
+  if (_screen == SCR_MAP) {
+    mapLiveBegin();
+    if (!_asleep && !locked()) layoutMap();
+  }
 }
 
 // Map tools > Hiking trails: the overlay on / off, every decoded tile redrawn.
 void UITask::setTrails(bool on) {
+  if (kidBlock()) { navToolsPopup(); return; }
   lvport::setTrailsOn(on);
   mapview::s_trails_on = on;
   mapview::s_cache.invalidate();
@@ -1996,6 +2041,7 @@ void UITask::setTrails(bool on) {
 
 // Map tools > Map: another base layer, its tiles from its own folder.
 void UITask::setMapLayer(int i) {
+  if (kidBlock()) { navToolsPopup(); return; }
   if (!mapview::applyLayer(i)) { showToast(TR("Wait for the download to finish")); return; }
   lvport::setMapLayer(i);
   mapLiveBegin();   // live tiles: from the new layer's server
@@ -2007,6 +2053,7 @@ void UITask::setMapLayer(int i) {
 
 // Map tools > Vector map (test): /sdcard/vmap drawn on the device where it has data.
 void UITask::setVectorMap(bool on) {
+  if (kidBlock()) { navToolsPopup(); return; }
   lvport::setVectorOn(on);
   mapview::s_provider = on ? (mapview::TileProvider*)&mapview::s_vector : &mapview::s_raster;
   mapview::s_cache.invalidate();
@@ -2016,14 +2063,17 @@ void UITask::setVectorMap(bool on) {
 }
 
 void UITask::setLiveTiles(bool on) {
+  if (kidBlock()) { navToolsPopup(); return; }
   lvport::setLiveTiles(on);
   if (on) {
-    char ssid[33], pass[65];
+    char ssid[33] = "", pass[65] = "";
     if (!lvport::wifiAllowed()) showToast(TR("WiFi is off - Settings > WiFi"));
     else if (!lvport::loadWifi(ssid, sizeof(ssid), pass, sizeof(pass))) showToast(TR("Pick a WiFi network first - Settings > WiFi"), 3000);
+    memset(pass, 0, sizeof(pass));
     mapLiveBegin();
     mapview::s_available = lvport::mountStorage() && mapview::s_provider->available();
   } else {
+    _map_live_paused = false;
     mapview::s_dl.liveEnd();
   }
   if (_screen == SCR_MAP) layoutMap();
@@ -2069,6 +2119,10 @@ void UITask::mapDownloadTick() {
     if (_screen == SCR_MAP) layoutMap();
   }
   _dl_last_state = st;
+  if (_screen == SCR_MAP && _map_live_paused && !_asleep && !locked() && !wifiAnyUser()) {
+    mapLiveBegin();
+    layoutMap();
+  }
 
   static Every next_ui;
   if (!next_ui.due(500)) return;
@@ -2118,6 +2172,8 @@ void UITask::simMapAt(const char* spec) {
 #if defined(SIM_PLATFORM)
 // Sim page / tests: a saved WiFi network without going through Settings > WiFi.
 extern "C" EMSCRIPTEN_KEEPALIVE void sim_wifi_save(const char* ssid, const char* pass) { lvport::saveWifi(ssid, pass); }
+// ...and whether live map tiles are currently armed (tests).
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_map_live_on() { return mapview::s_dl.liveOn(); }
 // ...and this device's name (a test mentions it).
 extern "C" EMSCRIPTEN_KEEPALIVE const char* sim_node_name() { return the_mesh.getNodeName(); }
 #endif

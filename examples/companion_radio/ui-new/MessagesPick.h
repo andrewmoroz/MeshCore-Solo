@@ -22,15 +22,29 @@ inline int MessagesScreen::renderModeSelect(DisplayDriver& display) {
     _task->getRoomUnreadCount()
   };
   // Rooms have no local ring to overflow the same way (see UITask::getAnyUnreadOverflow).
-  bool overflow[3] = { _task->getAnyDMUnreadOverflow(), anyChannelUnreadOverflow(), false };
+  bool overflow[3] = { _task->getAnyDMUnreadOverflow(), _task->getAnyChannelUnreadOverflow(), false };
   for (int i = 0; i < 3; i++) {
     int y = start_y + i * item_h;
     bool sel = (i == _mode_sel);
     display.drawSelectionRow(0, y - 1, display.width(), item_h - 1, sel);
-    display.setCursor(2, y);
-    display.print(opts[i]);
-    if (badges[i] > 0)
+    const bool disabled = (i == 0 || i == 2) && !_task->kidDmAllowed();
+    char off_buf[32];
+    int off_w = 0;
+    if (disabled) {
+      display.translateUTF8ToBlocks(off_buf, TR("off"), sizeof(off_buf));
+      off_w = display.getTextWidth(off_buf);
+    }
+    int rw = badges[i] > 0 ? display.unreadBadgeWidth(badges[i], overflow[i]) + 2
+           : (disabled ? off_w + 4 : 0);
+    bool name_marquee = sel && !_ctx_menu.active;
+    int r = display.drawTextEllipsized(2, y, display.width() - 4 - rw, opts[i], name_marquee);
+    if (name_marquee && r > 0) mq_delay = r;
+    if (badges[i] > 0) {
       display.drawUnreadBadge(display.width() - 1, y, badges[i], sel, overflow[i]);
+    } else if (disabled) {
+      display.setCursor(display.width() - 2 - off_w, y);
+      display.print(off_buf);
+    }
   }
   display.setColor(UIColor::primary_txt);
   renderMenuOver(display, mq_delay);
@@ -111,10 +125,19 @@ inline int MessagesScreen::renderChannelPick(DisplayDriver& display) {
     }
     ChannelDetails ch;
     if (the_mesh.getChannel(_channel_indices[list_idx], ch)) {
-      uint8_t unread = _history.chUnread(_channel_indices[list_idx]);
-      bool ch_overflow = unread > 0 && _history.chUnreadOverflow(_channel_indices[list_idx]);
-      int bw = unread > 0 ? display.unreadBadgeWidth(unread, ch_overflow) + 2 : 0;
-      int sw = chIsFav(_channel_indices[list_idx]) ? favStarWidth(display) : 0;
+      const uint8_t ch_idx = _channel_indices[list_idx];
+      const bool disabled = !_task->kidChannelAllowed(ch_idx);
+      uint8_t unread = disabled ? 0 : _history.chUnread(ch_idx);
+      bool ch_overflow = unread > 0 && _history.chUnreadOverflow(ch_idx);
+      char off_buf[32];
+      int off_w = 0;
+      if (disabled) {
+        display.translateUTF8ToBlocks(off_buf, TR("off"), sizeof(off_buf));
+        off_w = display.getTextWidth(off_buf);
+      }
+      int bw = disabled ? off_w + 4
+             : (unread > 0 ? display.unreadBadgeWidth(unread, ch_overflow) + 2 : 0);
+      int sw = (!disabled && chIsFav(ch_idx)) ? favStarWidth(display) : 0;
       // See the channel/DM history bodies' identical comment: suppress this
       // row's own marquee while a context menu covers it, so the two don't
       // fight over DisplayDriver's single shared marquee slot.
@@ -122,8 +145,12 @@ inline int MessagesScreen::renderChannelPick(DisplayDriver& display) {
       int r = display.drawTextEllipsized(2, y, display.width() - 4 - bw - sw - reserve, ch.name, name_marquee);
       if (name_marquee && r > 0) mq_delay = r;
       if (sw) drawFavStar(display, display.width() - reserve - bw - sw + 1, y);
-      if (unread > 0)
+      if (disabled) {
+        display.setCursor(display.width() - reserve - 2 - off_w, y);
+        display.print(off_buf);
+      } else if (unread > 0) {
         display.drawUnreadBadge(display.width() - reserve, y, unread, sel, ch_overflow);
+      }
     }
   });
 
@@ -142,8 +169,14 @@ inline bool MessagesScreen::inputModeSelect(char c) {
         cleared = getDMUnreadTotal();
         _task->clearAllDMUnread();
       } else if (_mode_sel == 1) {
-        cleared = _task->getChannelUnreadCount();
-        clearAllChannelUnread();
+        if (_task->kidModeActive()) {
+          uint8_t ch = _task->kidAllowedChannel();
+          cleared = ch != NodePrefs::NO_CHANNEL ? (int)_history.chUnread(ch) : 0;
+          if (ch != NodePrefs::NO_CHANNEL) _history.setChUnread(ch, 0);
+        } else {
+          cleared = _task->getChannelUnreadCount();
+          clearAllChannelUnread();
+        }
       } else {
         cleared = _task->getRoomUnreadCount();
         _task->clearRoomUnread();
@@ -160,6 +193,7 @@ inline bool MessagesScreen::inputModeSelect(char c) {
   if (c == KEY_UP)   { _mode_sel = (_mode_sel > 0) ? _mode_sel - 1 : 2; return true; }
   if (c == KEY_DOWN) { _mode_sel = (_mode_sel < 2) ? _mode_sel + 1 : 0; return true; }
   if (c == KEY_CONTEXT_MENU) {
+    if (_task->kidModeActive() && _mode_sel != 1) { _task->showKidLocked(); return true; }
     // PopupMenu stores the title pointer verbatim — use static strings.
     static const char* MODE_TITLES[] = { TRN("DM options"), TRN("Channel options"), TRN("Room options") };
     _ctx_menu.begin(i18n::tr(MODE_TITLES[_mode_sel < 3 ? _mode_sel : 0]), 1);
@@ -170,6 +204,7 @@ inline bool MessagesScreen::inputModeSelect(char c) {
     if (_mode_sel == 1) {
       enterChannelList(_channel_sel < _num_channels ? _channel_indices[_channel_sel] : -1);
     } else {
+      if (!_task->kidDmAllowed()) { _task->showKidLocked(); return true; }
       _room_mode = (_mode_sel == 2);
       if (_room_mode) _task->clearRoomUnread();
       _find.clear();
@@ -400,6 +435,8 @@ inline bool MessagesScreen::inputChannelPick(char c) {
     // LEFT/RIGHT -- and Enter, via VALUE_NEXT below -- cycle Notif/Melody/Fav
     // in place; the menu stays open and only Back closes it.
     if (!_pin_picker_active && !_delete_pick_active && !_scope_pick_active && (keyIsPrev(c) || keyIsNext(c))) {
+      if (!_ctx_menu.selectedIsValue()) return true;
+      if (_task->kidBlock()) return true;
       cycleChannelCtxValue(_ctx_menu.selectedIndex(), keyIsNext(c) ? 1 : -1);
       return true;
     }
@@ -438,6 +475,7 @@ inline bool MessagesScreen::inputChannelPick(char c) {
       return true;
     }
     if (res == PopupMenu::VALUE_NEXT) {
+      if (_task->kidBlock()) return true;
       cycleChannelCtxValue(_ctx_menu.selectedIndex(), 1);
       return true;   // still open -- the save/rebuild below waits for close
     }
@@ -449,6 +487,8 @@ inline bool MessagesScreen::inputChannelPick(char c) {
         int cleared = (int)_history.chUnread(ch_idx);
         _history.setChUnread(ch_idx, 0);
         markReadAlert(cleared);
+      } else if (_task->kidModeActive()) {
+        _task->showKidLocked();
       } else if (sel == 4) {              // Scope
         const ScopeList& sl = the_mesh.scopeList();
         textfit::fmt(_ctx_scope_def, sizeof(_ctx_scope_def), TR("Default (%s)"), sl.name(sl.default_idx));
@@ -505,6 +545,7 @@ inline bool MessagesScreen::inputChannelPick(char c) {
     if (c == KEY_DOWN && total > 0) { _channel_sel = (_channel_sel < total - 1) ? _channel_sel + 1 : 0; return true; }
   }
   if (c == KEY_ENTER && _channel_sel == _num_channels && !_pick_bot_channel) {
+    if (_task->kidBlock()) return true;
     int idx = findFreeChannelSlot();
     if (idx < 0) _task->showAlert(TR("Channels full"), 1200);
     else         _ch_view.openAdd(idx);
@@ -512,6 +553,7 @@ inline bool MessagesScreen::inputChannelPick(char c) {
   }
   if (c == KEY_ENTER && _num_channels > 0 && _channel_sel < _num_channels) {
     _sel_channel_idx = _channel_indices[_channel_sel];
+    if (!_task->kidChannelAllowed(_sel_channel_idx)) { _task->showKidLocked(); return true; }
     if (_pick_target) { commitPickTargetChannel(_sel_channel_idx); return true; }
     if (_pick_fav_slot >= 0) { commitPickFavChannel(_sel_channel_idx); return true; }
     if (_pick_bot_channel) { commitPickBotChannel(_sel_channel_idx); return true; }
@@ -526,6 +568,7 @@ inline bool MessagesScreen::inputChannelPick(char c) {
   }
   if (c == KEY_CONTEXT_MENU && _num_channels > 0 && _channel_sel < _num_channels) {
     uint8_t ch_idx = _channel_indices[_channel_sel];
+    if (!_task->kidChannelAllowed(ch_idx)) { _task->showKidLocked(); return true; }
     _ctx_ch_idx = ch_idx;   // freeze the menu's target channel
     textfit::fmt(_ctx_notif_item, sizeof(_ctx_notif_item), TR("Notif: %s"),
              i18n::tr(NOTIF_LABELS[chNotifState(ch_idx)]));

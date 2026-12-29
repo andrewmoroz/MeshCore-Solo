@@ -43,6 +43,7 @@ class UITask;
 
 #include "DataStore.h"
 #include "NodePrefs.h"
+#include "ui-core/KidMode.h"
 #include "ScopeList.h"
 #include "BotLog.h"
 #if FEAT_SD_BACKUP
@@ -252,6 +253,9 @@ public:
   const AdvertPath* recentlyHeard(int& count);
   // The hops of a node's last advert heard (since the start), or -1.
   int  advertHops(const uint8_t* pub_key) const;
+  uint32_t advertRecvTime(const uint8_t* pub_key) const;
+  uint32_t contactLastModForUi(const ContactInfo& ci) const;
+  uint8_t  contactOutPathForUi(const ContactInfo& ci) const;
   int  getDiscoverResults(DiscoverResult dest[], int max_count);
 
   // On-device contact management — lets Nearby Nodes add a discovered node or
@@ -321,6 +325,7 @@ public:
   bool sendUiRequest(const uint8_t* pub_key, uint8_t req_type, AnswerCallback cb, uint32_t* est_timeout);
   // One with a body of its own (Neighbours), its type first.
   bool sendUiRequest(const uint8_t* pub_key, const uint8_t* body, uint8_t len, AnswerCallback cb, uint32_t* est_timeout);
+  void cancelUiRequest() { _ui_request = 0; _answer_cb = nullptr; }
   void clearPingResult(uint32_t tag);
   PingResult* getPingResult(uint32_t tag);
 
@@ -444,6 +449,7 @@ public:
   // path uses; the async result lands in onContactResponse() and is pushed to
   // the UI via Listener::onRoomLoginResult().
   bool sendRoomLogin(const ContactInfo& contact, const char* password, uint32_t& est_timeout) {
+    if (!kidmode::dmAllowed(&_prefs)) return false;
     if (sendLogin(contact, password, est_timeout) == MSG_SEND_FAILED) return false;
     clearPendingReqs();
     memcpy(&ui_pending_login, contact.id.pub_key, 4); // match this in onContactResponse()
@@ -463,14 +469,66 @@ public:
     if (ui_pending_login && memcmp(&ui_pending_login, pub_key, 4) == 0) ui_pending_login = 0;
   }
 
+  // Work around BaseChatMesh::stopConnection() breaking on the first lower-slot
+  // tombstone (keep_alive_millis == 0, matching server_id) while leaving a live
+  // higher slot active (zero edits to src/). Fast path is O(1) stopConnection();
+  // fallback overwrites free tombstone slots with unique transient keys, clears
+  // the live slot, then frees the transient slots.
+  void stopConnectionForce(const uint8_t* pub_key) {
+    static_assert(PUB_KEY_SIZE >= 16, "PUB_KEY_SIZE");
+    if (!pub_key) return;
+    stopConnection(pub_key);
+    if (!hasConnectionTo(pub_key)) return;
+    static uint64_t s_dummy_seq = 0;
+    uint64_t used[MAX_CONNECTIONS];
+    int n_used = 0;
+    ContactInfo d;
+    memset(&d, 0, sizeof(d));
+    auto fillDummy = [&](uint64_t seq) {
+      static const uint8_t TAG[8] = { 'M', 'C', '_', 'T', 'O', 'M', 'B', 0xA5 };
+      memset(d.id.pub_key, 0, PUB_KEY_SIZE);
+      memcpy(d.id.pub_key, TAG, sizeof(TAG));
+      memcpy(d.id.pub_key + sizeof(TAG), &seq, sizeof(seq));
+    };
+    for (int iter = 0; iter < MAX_CONNECTIONS; iter++) {
+      uint64_t seq = ++s_dummy_seq;
+      fillDummy(seq);
+      while (memcmp(d.id.pub_key, pub_key, PUB_KEY_SIZE) == 0 ||
+             hasConnectionTo(d.id.pub_key) ||
+             lookupContactByPubKey(d.id.pub_key, PUB_KEY_SIZE) != NULL) {
+        seq = ++s_dummy_seq;
+        fillDummy(seq);
+      }
+      if (!startConnection(d, 1)) break;
+      used[n_used++] = seq;
+    }
+    stopConnection(pub_key);
+    for (int i = 0; i < n_used; i++) {
+      fillDummy(used[i]);
+      stopConnection(d.id.pub_key);
+    }
+  }
+
   // On-device UI logout: drops the local keep-alive tracking (mirrors the app's
   // CMD_LOGOUT) and forgets the saved password, so the next room open prompts
   // for credentials again instead of silently re-using them. No packet is sent
   // to the server -- the room ACL has no session state to tear down, this is
   // purely local "forget this login" bookkeeping.
   void logoutRoom(const uint8_t* pub_key) {
-    stopConnection(pub_key);
+    stopConnectionForce(pub_key);
     forgetRoomPassword(pub_key);
+  }
+  // Drop only the local keep-alive connection tracking without forgetting the saved password.
+  void stopUiConnection(const uint8_t* pub_key) { stopConnectionForce(pub_key); }
+  // Drop every active keep-alive connection and in-flight login (covers app-initiated
+  // logins, Admin sessions, and rooms evicted from RoomSessions::TABLE_SIZE).
+  void stopAllConnections() {
+    clearPendingReqs();
+    memset(pending_login_pw, 0, sizeof(pending_login_pw));
+    ContactInfo c;
+    for (int idx = 0; getContactByIdx(idx, c); idx++) {
+      stopConnectionForce(c.id.pub_key);
+    }
   }
 
   // On-device-saved room/repeater login passwords, persisted to flash (own
@@ -522,6 +580,7 @@ public:
   // this one's (onCommandDataRecv).
   static const int ADMIN_TAG_LEN = 3;
   bool sendAdminCommand(const ContactInfo& contact, const char* cmd_text, uint32_t& est_timeout) {
+    if (!kidmode::dmAllowed(&_prefs)) return false;
     char tagged[MAX_TEXT_LEN + 1];
     const size_t len = strlen(cmd_text);
     if (len + ADMIN_TAG_LEN > MAX_TEXT_LEN) return false;
@@ -534,6 +593,7 @@ public:
     memcpy(&ui_pending_admin_reply, contact.id.pub_key, 4);
     return true;
   }
+  void cancelUiPendingAdminReply() { ui_pending_admin_reply = 0; }
 
   // A CLI command's save waits while a batch is open (MyMeshCli.h "batch on"):
   // a configurator's backup sets dozens of keys, and each /prefs.json write
@@ -696,6 +756,8 @@ public:
   // UITask's GPS duty-cycle "is anything live using GPS right now" check, so
   // the scheduler doesn't nap GPS out from under an in-flight bot request.
   bool isGpsFixPending() const { return _loc_fix.active; }
+  void cancelBlockedLocFix();
+  void cancelNodeDiscover() { _pending_node_discover_tag = 0; _pending_node_discover_until = 0; _discover_count = 0; }
 
 private:
   void setBotInbound(const mesh::Packet* pkt, const ContactInfo* sender);   // for {path} {snr} {dist} !path !snr !dist
@@ -748,6 +810,7 @@ public:
   // Who may be told a password kept for another node or network: the cable, or
   // the device's own backup.
   bool commandTrusted() const {
+    if (_remote_cli) return false;
 #if FEAT_SD_BACKUP
     if (commandFromDevice()) return true;
 #endif

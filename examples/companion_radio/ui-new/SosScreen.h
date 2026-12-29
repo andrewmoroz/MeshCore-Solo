@@ -73,16 +73,26 @@ class SosScreen : public UIScreen {
         else           textfit::fmt(buf, n, TR("%u min"), s / 60);
         break;
       }
-      case K_CHANNELS: textfit::fmt(buf, n, TR("%d on"), SosEngine::channels(_prefs)); break;
+      case K_CHANNELS:
+        if (_task->kidModeActive()) textfit::copy(buf, n, TR("Disabled"));
+        else textfit::fmt(buf, n, TR("%d on"), SosEngine::channels(_prefs));
+        break;
       case K_DM1: case K_DM2: case K_DM3: {
+        if (_task->kidModeActive()) { textfit::copy(buf, n, TR("Disabled")); break; }
         int slot = k - K_DM1;
         ContactInfo* c = SosEngine::hasDm(_prefs, slot)
           ? the_mesh.lookupContactByPubKey(_prefs->sos_dm[slot], NodePrefs::FAVOURITE_PREFIX_LEN) : nullptr;
         textfit::copy(buf, n, c ? c->name : "-");
         break;
       }
-      case K_ACK:  snprintf(buf, n, "%s", _prefs->sos_ack[0] ? _prefs->sos_ack : "-"); break;
-      case K_MSG: snprintf(buf, n, "%s", _prefs->sos_msg[0] ? _prefs->sos_msg : "-"); break;
+      case K_ACK:
+        if (_task->kidModeActive()) textfit::copy(buf, n, TR("Disabled"));
+        else snprintf(buf, n, "%s", _prefs->sos_ack[0] ? _prefs->sos_ack : "-");
+        break;
+      case K_MSG:
+        if (_task->kidModeActive()) textfit::copy(buf, n, TR("Disabled"));
+        else snprintf(buf, n, "%s", _prefs->sos_msg[0] ? _prefs->sos_msg : "-");
+        break;
       case K_TEST: case K_START: {
         const SosEngine& s = _task->core().sos;
         textfit::copy(buf, n, s.idle() || s.trial() != (k == K_TEST) ? "" : TR("Running"));
@@ -181,7 +191,7 @@ public:
   SosScreen(UITask* task, NodePrefs* prefs, KeyboardWidget* kb) : _task(task), _prefs(prefs), _kb(kb) {}
 
   void onShow() override {   // the row stays: the contact list comes back here
-    _dirty = _picking;   // back from the picker: what was changed, and the pick, still to save
+    _dirty = _task->kidModeActive() ? false : _picking;   // back from the picker: what was changed, and the pick, still to save
     _picking = false;
     _kb_row = -1;
     _ch_list = false;
@@ -230,6 +240,9 @@ public:
     }
     if (c == KEY_UP)   { _sel = (_sel + ROW_COUNT - 1) % ROW_COUNT; return true; }
     if (c == KEY_DOWN) { _sel = (_sel + 1) % ROW_COUNT; return true; }
+    const Kind k = rows(_sel).kind;
+    const bool enter_only = (k == K_CHANNELS || k == K_ACK || k == K_MSG || k == K_TEST || k == K_START);
+    if ((c == KEY_ENTER || (!enter_only && (keyIsPrev(c) || keyIsNext(c)))) && _task->kidBlock()) return true;
     if (keyIsPrev(c))  { activate(-1, false); return true; }
     if (keyIsNext(c))  { activate(+1, false); return true; }
     if (c == KEY_ENTER) { activate(+1, true); return true; }

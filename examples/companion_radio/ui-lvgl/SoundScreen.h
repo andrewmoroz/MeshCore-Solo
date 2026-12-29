@@ -123,7 +123,13 @@ static void preview(UITask* ui, uint8_t b) {
 }
 
 static void onSoundMode(lv_event_t* e) {
-  s_ui->setSoundMode((int)lv_buttonmatrix_get_selected_button((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* m = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    if (p) lv_buttonmatrix_set_button_ctrl(m, soundctl::mode(p), LV_BUTTONMATRIX_CTRL_CHECKED);
+    return;
+  }
+  s_ui->setSoundMode((int)lv_buttonmatrix_get_selected_button(m));
 }
 static void onMelodyRow(lv_event_t* e) { s_ui->showMelodies((int)(uintptr_t)lv_event_get_user_data(e)); }
 static void onMelSlot(lv_event_t* e) {
@@ -230,7 +236,8 @@ void UITask::applySoundPrefs() {
 #endif
 }
 
-void UITask::setSoundMode(int mode) {
+void UITask::setSoundMode(int mode, bool from_ui) {
+  if (from_ui && kidBlock()) { if (_screen == SCR_SETTINGS_NAV) rebuildSoon(&UITask::rebuildSchemaSettings); return; }
   if (!_prefs || mode < 0 || mode >= soundctl::MODE_COUNT) return;
 #ifdef PIN_BUZZER
   soundctl::setMode(_prefs, _buzzer, (uint8_t)mode, isClientConnected());
@@ -242,6 +249,7 @@ void UITask::setSoundMode(int mode) {
 }
 
 void UITask::setSoundVolume(int level) {
+  if (kidBlock()) { if (_screen == SCR_SETTINGS_NAV) rebuildSoon(&UITask::rebuildSchemaSettings); return; }
   if (!_prefs) return;
 #ifdef PIN_BUZZER
   soundctl::setVolume(_prefs, _buzzer, (uint8_t)level);
@@ -371,11 +379,16 @@ void UITask::melodyPick(int idx) {
   s_sel = idx;
   styleCell(s_sel, true);
   syncControls();
-  preview(this, s_mel.notes[s_sel]);
+  if (!kidModeActive()) preview(this, s_mel.notes[s_sel]);
 }
 
 void UITask::melodySet(uint8_t which, int v) {
   using namespace sndview;
+  if (kidBlock()) {
+    syncControls();
+    if (s_bpm) choiceSetSelected(s_bpm, s_mel.bpm_idx);
+    return;
+  }
   if (which == MS_BPM) {
     if (v < 0 || v >= soundctl::BPM_COUNT) return;
     s_mel.bpm_idx = (uint8_t)v;
@@ -398,6 +411,7 @@ void UITask::melodySet(uint8_t which, int v) {
 
 void UITask::melodyAction(uint8_t act) {
   using namespace sndview;
+  if (kidBlock()) return;
   switch (act) {
     case MA_PLAY:
       if (melodyPlaying()) { stopMelody(); s_play_all = false; break; }
@@ -431,6 +445,7 @@ void UITask::melodyAction(uint8_t act) {
 // ── A conversation's melody (its options popup) ───────────────────────────────
 
 void UITask::conversationMelody(int v) {
+  if (kidBlock()) { navClosePopup(); return; }
   if (!_prefs || v < 0 || v >= soundctl::OVERRIDE_COUNT) return;
   contactctl::setMelody(_prefs, convview::s_key, (uint8_t)v);
   prefsSave();

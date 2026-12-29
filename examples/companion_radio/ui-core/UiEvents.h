@@ -67,6 +67,19 @@ public:
     return true;
   }
 
+  template <class Pred>
+  void dropIf(Pred pred) {
+    int kept = 0;
+    for (int i = 0; i < _count; i++) {
+      const UiEvent& ev = _q[(_head + i) % SIZE];
+      if (!pred(ev)) {
+        if (kept != i) _q[(_head + kept) % SIZE] = ev;
+        kept++;
+      }
+    }
+    _count = kept;
+  }
+
 private:
   UiEvent _q[SIZE];
   int _head, _count;

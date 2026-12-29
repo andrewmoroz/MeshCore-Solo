@@ -164,7 +164,7 @@ public:
       size_t l = strlen(nm);
       if (l != NAME_LEN - 1 + 4 || strcmp(nm + l - 4, ".csv") != 0) continue;
       if (_file && strncmp(nm, _name, NAME_LEN - 1) == 0) continue;
-      if (_failed) {   // one of them has no #END yet: not to be sent like that
+      if (!_started || _failed) {   // paused or failed: one of them may have no #END yet
         char path[96];
         snprintf(path, sizeof(path), "%s/%s", _dir, nm);
         if (!hasEnd(path)) continue;
@@ -229,19 +229,38 @@ public:
     return gone;
   }
 
+  // Snapshot of the home zone for cross-core upload scrubbing (so the Core-0
+  // upload task never reads mutable _prefs->cov_home_* fields concurrently).
+  struct HomeZone {
+    int32_t  lat;
+    int32_t  lon;
+    uint32_t radius_m;
+    bool set() const { return radius_m && (lat || lon); }
+  };
+  HomeZone homeZone() const {
+    if (!_prefs) return { 0, 0, 0 };
+    return { _prefs->cov_home_lat, _prefs->cov_home_lon, NodePrefs::covHomeRadiusM(_prefs->cov_home_r) };
+  }
+
   // One finished file, just before its upload begins (the upload task): rows
-  // in the home zone out, then marked begun. -1: not read. The upload goes
-  // on to send it only when it's still there (a file of home rows only isn't),
-  // and not at all on -1: its home rows may still be in it (the card full?),
+  // in the home zone out, then marked begun. -1: not read, -2: cancelled. The
+  // upload goes on to send it only when it's still there (a file of home rows
+  // only isn't), and not at all on -1/-2: its home rows may still be in it,
   // so it stays waiting, unmarked, to be scrubbed again next time.
-  int scrubForUpload(const char* name) {
+  int scrubForUpload(const char* name, const HomeZone& hz, const bool* cancel = nullptr) {
+    if (isCancelled(cancel)) return -2;
     if (begun(name)) return 0;
-    const int r = homeSet() ? scrubFile(name, true) : 0;
+    const int r = hz.set() ? scrubFile(name, true, hz, cancel) : 0;
+    if (r == -2) return -2;
     if (r < 0) return -1;
+    if (isCancelled(cancel)) return -2;
     char mark[96];
     snprintf(mark, sizeof(mark), "%s/%.*s.up", _dir, NAME_LEN - 1, name);
     if (FILE* m = fopen(mark, "w")) fclose(m);
     return r;
+  }
+  int scrubForUpload(const char* name, const bool* cancel = nullptr) {
+    return scrubForUpload(name, homeZone(), cancel);
   }
 
   // Everything recorded on the card goes: the file being written (recording
@@ -346,15 +365,13 @@ private:
     if (!_fix_ok || _in_home || t < 1700000000UL) return false;
     return _ready && _ready();
   }
-  bool homeSet() const {
-    return _prefs && NodePrefs::covHomeRadiusM(_prefs->cov_home_r) && (_prefs->cov_home_lat || _prefs->cov_home_lon);
+  bool homeSet() const { return homeZone().set(); }
+  static bool inHome(int32_t lat, int32_t lon, const HomeZone& hz) {
+    if (!hz.set()) return false;
+    return geo::haversineKm(lat, lon, hz.lat, hz.lon) * 1000.0f < (float)hz.radius_m;
   }
-  bool inHome(const Fix& f) const { return inHome(f.lat, f.lon); }
-  bool inHome(int32_t lat, int32_t lon) const {
-    if (!homeSet()) return false;
-    const uint32_t r = NodePrefs::covHomeRadiusM(_prefs->cov_home_r);
-    return geo::haversineKm(lat, lon, _prefs->cov_home_lat, _prefs->cov_home_lon) * 1000.0f < (float)r;
-  }
+  bool inHome(const Fix& f) const { return inHome(f.lat, f.lon, homeZone()); }
+  bool inHome(int32_t lat, int32_t lon) const { return inHome(lat, lon, homeZone()); }
 
   // An upload of this file has begun (its .up mark, made by scrubForUpload).
   bool begun(const char* name) const {
@@ -364,11 +381,14 @@ private:
     return stat(mark, &st) == 0;
   }
 
+  static bool isCancelled(const bool* c) { return c && __atomic_load_n(c, __ATOMIC_ACQUIRE); }
+
   // `name` (in _dir) without its rows in the home zone, through a .tmp copy;
   // the # lines (header, #RPT, #END) as they were. A finished file left with
   // no rows is deleted (`finished`; the one being written stays, header only).
-  // The rows taken out, -1 when it can't be read or written.
-  int scrubFile(const char* name, bool finished) {
+  // The rows taken out, -1 when it can't be read or written, -2 if cancelled.
+  int scrubFile(const char* name, bool finished, const HomeZone& hz, const bool* cancel = nullptr) {
+    if (isCancelled(cancel)) return -2;
     char path[96], tmp[96];
     snprintf(path, sizeof(path), "%s/%s", _dir, name);
     snprintf(tmp, sizeof(tmp), "%s/%.*s.tmp", _dir, NAME_LEN - 1, name);
@@ -378,17 +398,21 @@ private:
     if (!out) { fclose(in); return -1; }
     char line[160];
     int gone = 0, kept = 0;
-    bool ok = true;
+    bool ok = true, cancelled = false;
     uint32_t n = 0;
     while (fgets(line, sizeof(line), in)) {
+      if (isCancelled(cancel)) { cancelled = true; break; }
       if ((++n & 255) == 0) watchdog::feed();   // scrubHome() goes through every file waiting
       if (line[0] != '#') {
         // t,lat,lon,...
         const char* la = strchr(line, ',');
         const char* lo = la ? strchr(la + 1, ',') : nullptr;
         if (la && lo) {
-          const int32_t lat = (int32_t)lround(strtod(la + 1, nullptr) * 1e6), lon = (int32_t)lround(strtod(lo + 1, nullptr) * 1e6);
-          if (inHome(lat, lon)) { gone++; continue; }
+          const double dla = strtod(la + 1, nullptr), dlo = strtod(lo + 1, nullptr);
+          if (dla >= -90 && dla <= 90 && dlo >= -180 && dlo <= 180) {
+            const int32_t lat = (int32_t)lround(dla * 1e6), lon = (int32_t)lround(dlo * 1e6);
+            if (inHome(lat, lon, hz)) { gone++; continue; }
+          }
         }
         kept++;
       }
@@ -397,12 +421,16 @@ private:
     }
     fclose(in);
     if (fclose(out) != 0) ok = false;
+    if (cancelled || isCancelled(cancel)) { remove(tmp); return -2; }
     if (!ok) { remove(tmp); return -1; }
     if (gone == 0) { remove(tmp); return 0; }
     remove(path);
     if (finished && kept == 0) { remove(tmp); return gone; }
     if (rename(tmp, path) != 0) return -1;
     return gone;
+  }
+  int scrubFile(const char* name, bool finished, const bool* cancel = nullptr) {
+    return scrubFile(name, finished, homeZone(), cancel);
   }
 
   static void fmtDeg(char* b, int n, int32_t v) {   // 1e6 degrees, 5 decimals, rounded
@@ -646,5 +674,6 @@ public:
   int scrubHome() { return -1; }
   bool clearAll() { return false; }
   void finishNow() {}
+  void pause() {}
 };
 #endif

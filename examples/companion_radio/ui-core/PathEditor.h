@@ -1,4 +1,5 @@
 #pragma once
+#include "KidMode.h"
 // Path editor: the route to one node as a list of repeaters, traced and saved.
 // Shared by both frontends (ui-new's Path screen, ui-lvgl's Route screen and
 // its "pick on the map" mode); the view only draws rows and calls the actions
@@ -69,12 +70,13 @@ public:
     _state = IDLE;
     _fail = FAIL_NONE;
     _links = 0;
-    _stored = c->out_path_len != OUT_PATH_UNKNOWN;
+    const uint8_t plen = the_mesh.contactOutPathForUi(*c);
+    _stored = plen != OUT_PATH_UNKNOWN;
     _pinned = _stored && (c->flags & CONTACT_FLAG_ROUTE_PINNED) != 0;
     _too_long = false;
     if (_stored) {
-      uint8_t size = (c->out_path_len >> 6) + 1;
-      uint8_t cnt = c->out_path_len & 63;
+      uint8_t size = (plen >> 6) + 1;
+      uint8_t cnt = plen & 63;
       _too_long = cnt > MAX_HOPS;
       for (uint8_t i = 0; i < cnt && _n < MAX_HOPS; i++) loadHash(&c->out_path[i * size], size);
     }
@@ -92,6 +94,7 @@ public:
   // when the route is already stored. True when it took effect now.
   bool pinned() const { return _pinned; }
   bool setPinned(bool on) {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return false;
     _pinned = on;
     if (!_stored) return false;
     the_mesh.setContactPinned(_target_key, on);
@@ -180,6 +183,7 @@ public:
   int chainNodes() const { return toNode() ? _n + 1 : _n; }
 
   bool trace() {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return false;
     if (_state == RUNNING) return false;
     _probe = false;
     _links = 0;
@@ -193,6 +197,7 @@ public:
   // break at the node itself.
   bool canProbe() const { return _state == TIMEOUT && _n > 0; }
   bool probe() {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return false;
     if (_state == RUNNING || _n == 0) return false;
     _probe = true;
     _reached = 0;
@@ -272,6 +277,7 @@ public:
   };
 
   bool discover(int tries) {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return false;
     if (tries < 1) tries = 1;
     stopDiscover();
     _found_n = 0;
@@ -283,6 +289,11 @@ public:
     if (_disc_waiting) the_mesh.cancelPathDiscovery();
     _disc_waiting = false;
     _disc_tries = 0;
+  }
+  // Abort any in-flight trace or path discovery without mutating edited hops.
+  void cancel() {
+    cancelTrace();
+    stopDiscover();
   }
   bool discovering() const { return _disc_tries > 0 && _disc_done < _disc_tries; }
   bool discoverWaiting() const { return _disc_waiting; }   // a try is out, its reply awaited
@@ -359,6 +370,7 @@ public:
   bool tooLong() const { return _too_long; }
   bool canSave() const { return !_too_long && saveWidth() > 0; }
   bool save() {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return false;
     uint8_t w = saveWidth();
     if (w == 0 || _too_long) return false;
     uint8_t path[MAX_HOPS * 3];
@@ -374,6 +386,7 @@ private:
   static PathEditor*& discOwner() { static PathEditor* p = nullptr; return p; }
 
   bool discoverSend() {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) { stopDiscover(); return false; }
     uint32_t est = 0;
     discOwner() = this;
     _disc_failed = false;
@@ -391,6 +404,7 @@ private:
 
   void pollDiscover() {
     if (_disc_tries == 0) return;
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) { stopDiscover(); return; }
     if (_disc_waiting) {
       if ((int32_t)(millis() - _disc_at) < 0) return;
       the_mesh.cancelPathDiscovery();   // no reply in time
@@ -408,6 +422,7 @@ private:
   }
 
   static void onDiscovered(const uint8_t* key, const uint8_t* out, uint8_t out_len, const uint8_t* back, uint8_t back_len) {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return;
     PathEditor* e = discOwner();
     if (!e || !e->_disc_waiting || memcmp(key, e->_target_key, PUB_KEY_SIZE) != 0) return;
     e->record(out, out_len, back, back_len);

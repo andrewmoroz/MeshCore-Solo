@@ -30,14 +30,20 @@
 
 namespace ota {
 
-enum State : uint8_t { IDLE, CONNECTING, CHECKING, CHECKED, INSTALLING, DONE, FAILED };
-static volatile uint8_t s_state = IDLE;
+enum State : uint8_t { IDLE, CONNECTING, CHECKING, CHECKED, INSTALLING, DONE, FAILED, CANCELLED };
+static uint8_t s_state = IDLE;
+static bool s_cancel = false;
+static uint8_t loadState() { return __atomic_load_n(&s_state, __ATOMIC_ACQUIRE); }
+static void storeState(uint8_t st) { __atomic_store_n(&s_state, st, __ATOMIC_RELEASE); }
+static bool loadCancel() { return __atomic_load_n(&s_cancel, __ATOMIC_ACQUIRE); }
+static void storeCancel(bool v) { __atomic_store_n(&s_cancel, v, __ATOMIC_RELEASE); }
 static char s_msg[96] = "";          // why it failed / what was found
 static char s_latest[24] = "";       // the release tag
 static char s_url[256] = "";         // the asset's download URL
 static volatile uint32_t s_size = 0, s_written = 0;
 static uint32_t s_since = 0;         // WiFi connect start / restart countdown
 static bool s_newer = false;         // the release is newer than this build
+static bool s_net_held = false;      // OTA acquired WiFi and still needs a release on FAILED/up-to-date/sleep
 static uint8_t s_job = 0;            // what the task does once the WiFi is up: 1 check, 2 install
 
 // "v1.28" / "1.28.3" / "v2.0-rc1" -> comparable number; 0 when it isn't a
@@ -55,55 +61,66 @@ static uint32_t versionNum(const char* v) {
 }
 
 #if OTA_SUPPORTED
-static TaskHandle_t s_task = nullptr;
+static bool s_running = false;
+static bool isRunning() { return __atomic_load_n(&s_running, __ATOMIC_ACQUIRE); }
 
-static void fail(const char* m) { snprintf(s_msg, sizeof(s_msg), "%s", m); s_state = FAILED; }
+static void fail(const char* m) { snprintf(s_msg, sizeof(s_msg), "%s", m); storeState(FAILED); }
+static State failTask(const char* m) { snprintf(s_msg, sizeof(s_msg), "%s", m); return FAILED; }
 
-static void check(HTTPClient& http, NetworkClientSecure& tls) {
-  if (!http.begin(tls, "https://api.github.com/repos/" OTA_REPO "/releases/latest")) { fail(TR("Bad release URL")); return; }
+static State check(HTTPClient& http, NetworkClientSecure& tls) {
+  if (loadCancel()) return CANCELLED;
+  if (!http.begin(tls, "https://api.github.com/repos/" OTA_REPO "/releases/latest")) return failTask(TR("Bad release URL"));
   http.addHeader("Accept", "application/vnd.github+json");
   int code = http.GET();
+  if (loadCancel()) { http.end(); return CANCELLED; }
   if (code != 200) {
-    if (code == 404) fail(TR("No published release yet"));
-    else if (code < 0) fail(HTTPClient::errorToString(code).c_str());
-    else { textfit::fmt(s_msg, sizeof(s_msg), TR("GitHub answered %d"), code); s_state = FAILED; }
     http.end();
-    return;
+    if (code == 404) return failTask(TR("No published release yet"));
+    if (code < 0) return failTask(HTTPClient::errorToString(code).c_str());
+    textfit::fmt(s_msg, sizeof(s_msg), TR("GitHub answered %d"), code);
+    return FAILED;
   }
   String body = http.getString();   // tens of KB: lands in PSRAM (large mallocs do)
   http.end();
+  if (loadCancel()) return CANCELLED;
   const char* b = body.c_str();
-  if (!jsonr::findStr(b, "tag_name", s_latest, sizeof(s_latest))) { fail(TR("Unexpected answer from GitHub")); return; }
+  char tag[sizeof(s_latest)] = "";
+  if (!jsonr::findStr(b, "tag_name", tag, sizeof(tag))) return failTask(TR("Unexpected answer from GitHub"));
   const char* a = strstr(b, OTA_ASSET_SUFFIX "\"");   // the asset's "name" comes before its size / URL
-  if (!a) { textfit::fmt(s_msg, sizeof(s_msg), TR("%s has no image for this device"), s_latest); s_state = FAILED; return; }
+  if (!a) { textfit::fmt(s_msg, sizeof(s_msg), TR("%s has no image for this device"), tag); return FAILED; }
   const char* sz = strstr(a, "\"size\":");
   s_size = sz ? (uint32_t)strtoul(sz + 7, nullptr, 10) : 0;
-  if (!jsonr::findStr(a, "browser_download_url", s_url, sizeof(s_url)) || !s_size) { fail(TR("Unexpected answer from GitHub")); return; }
-  uint32_t have = versionNum(FIRMWARE_VERSION), got = versionNum(s_latest);
+  if (!jsonr::findStr(a, "browser_download_url", s_url, sizeof(s_url)) || !s_size) return failTask(TR("Unexpected answer from GitHub"));
+  uint32_t have = versionNum(FIRMWARE_VERSION), got = versionNum(tag);
   s_newer = !have || got > have;
-  s_state = CHECKED;
+  if (loadCancel()) return CANCELLED;
+  snprintf(s_latest, sizeof(s_latest), "%s", tag);
+  return CHECKED;
 }
 
-static void install(HTTPClient& http, NetworkClientSecure& tls) {
+static State install(HTTPClient& http, NetworkClientSecure& tls) {
   s_written = 0;
-  if (!http.begin(tls, s_url)) { fail(TR("Bad download URL")); return; }
+  if (loadCancel()) return CANCELLED;
+  if (!http.begin(tls, s_url)) return failTask(TR("Bad download URL"));
   int code = http.GET();   // github.com answers with a redirect to its download host
+  if (loadCancel()) { http.end(); return CANCELLED; }
   if (code != 200) {
-    if (code < 0) fail(HTTPClient::errorToString(code).c_str());
-    else { textfit::fmt(s_msg, sizeof(s_msg), TR("Download answered %d"), code); s_state = FAILED; }
     http.end();
-    return;
+    if (code < 0) return failTask(HTTPClient::errorToString(code).c_str());
+    textfit::fmt(s_msg, sizeof(s_msg), TR("Download answered %d"), code);
+    return FAILED;
   }
   int len = http.getSize();
-  if (len <= 0 || (uint32_t)len != s_size) { fail(TR("Download size doesn't match the release")); http.end(); return; }
-  if (!Update.begin(len)) { textfit::fmt(s_msg, sizeof(s_msg), TR("No room for the update: %s"), Update.errorString()); s_state = FAILED; http.end(); return; }
+  if (len <= 0 || (uint32_t)len != s_size) { http.end(); return failTask(TR("Download size doesn't match the release")); }
+  if (loadCancel()) { http.end(); return CANCELLED; }
+  if (!Update.begin(len)) { textfit::fmt(s_msg, sizeof(s_msg), TR("No room for the update: %s"), Update.errorString()); http.end(); return FAILED; }
   uint8_t* buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!buf) buf = (uint8_t*)malloc(4096);
   NetworkClient* in = http.getStreamPtr();
   uint32_t last_data = millis();
   bool ok = buf != nullptr;
   if (!ok) textfit::copy(s_msg, sizeof(s_msg), TR("Out of memory"));
-  while (ok && s_written < (uint32_t)len) {
+  while (ok && !loadCancel() && s_written < (uint32_t)len) {
     size_t avail = in->available();
     if (!avail || (s_written == 0 && avail < 16)) {   // the header check below wants its 16 bytes in one read
       if (!in->connected() || millis() - last_data > 20000) { textfit::copy(s_msg, sizeof(s_msg), TR("Download stalled")); ok = false; break; }
@@ -119,18 +136,21 @@ static void install(HTTPClient& http, NetworkClientSecure& tls) {
       ok = false;
       break;
     }
+    if (loadCancel()) break;
     if (Update.write(buf, n) != (size_t)n) { textfit::fmt(s_msg, sizeof(s_msg), TR("Flash write failed: %s"), Update.errorString()); ok = false; break; }
     s_written += n;
   }
   free(buf);
   http.end();
-  if (!ok) { Update.abort(); s_state = FAILED; return; }
-  if (!Update.end(true)) { textfit::fmt(s_msg, sizeof(s_msg), TR("Image rejected: %s"), Update.errorString()); s_state = FAILED; return; }
-  s_state = DONE;
+  if (loadCancel()) { Update.abort(); return CANCELLED; }
+  if (!ok) { Update.abort(); return FAILED; }
+  if (!Update.end(true)) { textfit::fmt(s_msg, sizeof(s_msg), TR("Image rejected: %s"), Update.errorString()); return FAILED; }
+  return DONE;
 }
 
 static void task(void*) {
   mbedtls_platform_set_calloc_free(lvport::tlsCalloc, heap_caps_free);   // TLS buffers in PSRAM
+  State next = IDLE;
   {   // the connection is closed at its end, and only then let go of
     NetworkClientSecure tls;
     tls.setCACertBundle(ota_crt_bundle_start, ota_crt_bundle_end - ota_crt_bundle_start);
@@ -140,20 +160,23 @@ static void task(void*) {
     http.setConnectTimeout(10000);
     http.setTimeout(20000);
     http.setUserAgent("MeshCore-Solo-OTA");
-    if (s_job == 1) check(http, tls); else install(http, tls);
+    next = s_job == 1 ? check(http, tls) : install(http, tls);
   }
   lvport::netLetGo();
-  s_task = nullptr;
+  __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
+  storeState(next == DONE ? DONE : (loadCancel() ? CANCELLED : next));
   vTaskDelete(nullptr);
 }
 
 static bool startTask() {
-  s_state = s_job == 1 ? CHECKING : INSTALLING;
+  storeCancel(false);
+  __atomic_store_n(&s_running, true, __ATOMIC_RELEASE);
+  storeState(s_job == 1 ? CHECKING : INSTALLING);
   // Idle priority, as the tile fetch (LvglPort.h): HTTPClient only yields
   // with delay(0), which at priority 1 starves IDLE0 into a watchdog reset.
   lvport::netHold();
-  if (xTaskCreatePinnedToCore(task, "ota", 12288, nullptr, tskIDLE_PRIORITY, &s_task, 0) != pdPASS) {
-    s_task = nullptr;
+  if (xTaskCreatePinnedToCore(task, "ota", 12288, nullptr, tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
+    __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
     lvport::netLetGo();
     fail(TR("Out of memory (update task)"));
     return false;
@@ -174,10 +197,33 @@ void UITask::showOta() {
   buildOta();
 }
 
-// Something else holds the WiFi: a scan leaves it up.
-bool UITask::wifiInUse() const { return mapview::s_dl.active() || otaBusy() || ota::s_state == ota::CONNECTING || coverageBusy(); }
+// Canonical Tier-1 exclusive WiFi arbiter: none of these may overlap each other
+// or allow live tiles / SNTP to hijack WiFi.
+bool UITask::wifiInUse() const {
+  return mapview::s_dl.active() || otaBusy() || ota::loadState() == ota::CONNECTING ||
+         coverageWorkerBusy() || _wifi_scanning || s_wifi_test_ms != 0;
+}
 
-bool UITask::otaBusy() const { return ota::s_state == ota::CHECKING || ota::s_state == ota::INSTALLING || ota::s_state == ota::DONE; }
+bool UITask::wifiAnyUser() const {
+  return _wifi_claiming || wifiInUse() ||
+         (ota::s_net_held && ota::loadState() == ota::CHECKED && ota::s_newer && _screen == SCR_OTA && !_asleep) ||
+         mapview::s_dl.liveNet() || _ntp_hold_ms != 0;
+}
+
+void UITask::wifiPreemptPassive() {
+  if (_screen == SCR_MAP && !kidModeActive() && mapview::s_dl.liveOn()) _map_live_paused = true;
+  mapview::s_dl.liveEnd();
+  wifiClockCancelPending();
+}
+
+void UITask::wifiReleaseIfIdle() {
+  if (!wifiAnyUser()) lvport::netEnd();
+}
+
+bool UITask::otaBusy() const {
+  const uint8_t st = ota::loadState();
+  return st == ota::CHECKING || st == ota::INSTALLING || st == ota::DONE;
+}
 
 void UITask::buildOta() {
   lv_obj_t* body = newScreen(TR("Firmware update"), true);
@@ -204,12 +250,14 @@ void UITask::buildOta() {
 void UITask::refreshOta() {
   if (_screen != SCR_OTA || !_ota_status) return;
   using namespace ota;
+  const uint8_t cur = loadState();
   const char* btn = TR("Check for update");
   bool bar = false, btn_on = true;
   char st[128];
   st[0] = '\0';
-  switch (s_state) {
+  switch (cur) {
     case IDLE:
+    case CANCELLED:
 #if OTA_SUPPORTED
       textfit::copy(st, sizeof(st), TR("Looks for a newer release on GitHub."));
 #elif defined(SIM_PLATFORM)
@@ -250,7 +298,7 @@ void UITask::refreshOta() {
       break;
   }
   lv_label_set_text(_ota_status, st);
-  if (s_ota_latest) infoSet(s_ota_latest, s_latest);
+  if (s_ota_latest) infoSet(s_ota_latest, (cur == CHECKED || cur == INSTALLING || cur == DONE) ? s_latest : "");
   lv_label_set_text(_ota_btn_lbl, btn);
   if (bar) lv_obj_set_hidden(_ota_bar, false); else lv_obj_set_hidden(_ota_bar, true);
   if (btn_on) lv_obj_set_hidden(_ota_btn, false); else lv_obj_set_hidden(_ota_btn, true);
@@ -258,18 +306,26 @@ void UITask::refreshOta() {
 
 // The button: check (after bringing the WiFi up), then install what was found.
 void UITask::otaAction() {
+  if (kidBlock()) return;
 #if OTA_SUPPORTED
   using namespace ota;
-  if (otaBusy() || s_state == CONNECTING) return;
-  bool install = s_state == CHECKED && s_newer;
+  const uint8_t cur = loadState();
+  if (otaBusy() || cur == CONNECTING || isRunning()) return;
+  bool install = cur == CHECKED && s_newer;
   char ssid[33], pass[65];
   if (!lvport::wifiAllowed()) { showToast(TR("WiFi is off - Settings > WiFi")); return; }
   if (!lvport::loadWifi(ssid, sizeof(ssid), pass, sizeof(pass))) { showToast(TR("Pick a WiFi network first - Settings > WiFi"), 3000); return; }
-  if (mapview::s_dl.active()) { showToast(TR("A map download is running - stop it first")); return; }
-  mapview::s_dl.liveEnd();   // the update owns the WiFi from here
+  if (wifiInUse()) { showToast(TR("WiFi busy (a download or an update) - try later")); return; }
+  if (!install) s_latest[0] = '\0';
   s_job = install ? 2 : 1;
-  if (lvport::netState() == lvport::NET_UP) startTask();
-  else { lvport::netBegin(ssid, pass); s_state = CONNECTING; s_since = millis(); }
+  _wifi_claiming = true;
+  wifiPreemptPassive();
+  s_net_held = true;
+  bool started = true;
+  if (lvport::netState() == lvport::NET_UP) started = startTask();
+  else { storeCancel(false); lvport::netBegin(ssid, pass); storeState(CONNECTING); s_since = millis(); }
+  _wifi_claiming = false;
+  if (!started) { s_net_held = false; wifiReleaseIfIdle(); }
   refreshOta();
 #endif
 }
@@ -278,18 +334,33 @@ void UITask::otaAction() {
 void UITask::otaTick() {
   using namespace ota;
   static Every next;
-  if (s_state == IDLE || !next.due(250)) return;
+  uint8_t cur = loadState();
+  if (cur == IDLE || !next.due(250)) return;
+  if (cur == CANCELLED || (loadCancel() && cur != CHECKING && cur != INSTALLING && cur != DONE) ||
+      (kidModeActive() && cur != IDLE && cur != DONE) ||
+      ((!lvport::wifiAllowed() || lvport::wifiSavedCount() == 0) && cur != IDLE && cur != DONE)) {
+    otaCancelPending();
+    if (loadState() == IDLE) return;
+  }
 #if OTA_SUPPORTED
-  if (s_state == CONNECTING) {
+  cur = loadState();
+  if (cur == CONNECTING) {
     int ns = lvport::netState();
-    if (ns == lvport::NET_UP) startTask();
-    else if (ns == lvport::NET_FAILED || millis() - s_since > 20000) { lvport::netEnd(); fail(TR("WiFi: can't connect")); }
-  } else if (s_state == DONE) {
+    if (ns == lvport::NET_UP) {
+      if (!startTask()) { s_net_held = false; wifiReleaseIfIdle(); }
+    } else if (ns == lvport::NET_FAILED || millis() - s_since > 20000) {
+      fail(TR("WiFi: can't connect"));
+      s_net_held = false;
+      wifiReleaseIfIdle();
+    }
+  } else if (cur == DONE) {
     if (!s_since || s_job) { s_since = millis(); s_job = 0; }
     else if (millis() - s_since > 2000) { the_mesh.savePrefs(); ESP.restart(); }
-  } else if (s_state == FAILED && _screen != SCR_OTA) {
-    lvport::netEnd();
-    s_state = IDLE;
+  } else if ((cur == FAILED || cur == CHECKED) && _screen != SCR_OTA) {
+    otaCancelPending();
+  } else if (s_net_held && (cur == FAILED || (cur == CHECKED && (!s_newer || _asleep)))) {
+    s_net_held = false;
+    wifiReleaseIfIdle();
   }
 #endif
   refreshOta();
@@ -298,6 +369,28 @@ void UITask::otaTick() {
 // Leaving the screen: the WiFi goes unless the update is running.
 void UITask::otaLeave() {
   if (otaBusy()) { showToast(TR("Updating - wait for it to finish")); return; }
-  if (ota::s_state != ota::IDLE) { lvport::netEnd(); ota::s_state = ota::IDLE; }
+  otaCancelPending();
   showSettings();
+}
+
+void UITask::otaCancelPending() {
+  using namespace ota;
+  const uint8_t cur = loadState();
+  if (cur == CHECKING || cur == INSTALLING) {
+    storeCancel(true);
+    return;
+  }
+  if (cur == DONE) {
+    storeCancel(false);
+    return;
+  }
+  storeCancel(false);
+  if (cur != IDLE) {
+    storeState(IDLE);
+    s_msg[0] = '\0';
+    s_latest[0] = '\0';
+    s_net_held = false;
+    wifiReleaseIfIdle();
+    refreshOta();
+  }
 }

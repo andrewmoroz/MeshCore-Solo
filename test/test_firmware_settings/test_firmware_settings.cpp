@@ -166,13 +166,15 @@ TEST(Settings, EveryOneOutlastsARestartAndGoesWithABackup) {
   device("restarted", [&] { expectSame(allValues(), kept(), "after a restart"); });
 
   fsys::remove_all(DATA);
+  Values restored_want = kept();
+  restored_want["lock.kid"] = "off";   // backups omit screen lock PIN & lock.kid state
   device("restored", [&] {
     std::ifstream f(file, std::ios::binary);
     restore(std::string((std::istreambuf_iterator<char>(f)), {}));
-    expectSame(allValues(), kept(), "from the backup");
+    expectSame(allValues(), restored_want, "from the backup");
     pass(10000);
   });
-  device("restored and restarted", [&] { expectSame(allValues(), kept(), "from the backup, after a restart"); });
+  device("restored and restarted", [&] { expectSame(allValues(), restored_want, "from the backup, after a restart"); });
 }
 
 FIRMWARE_TEST_MAIN_NO_DEVICE()

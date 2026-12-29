@@ -559,8 +559,10 @@ class MessagesScreen : public UIScreen {
       _nav_active = true;            // keep the message view active underneath
       _nav_eta.reset();
     } else if (a == FS_SAVE) {
+      if (_task->kidBlock()) return;
       saveSharedWaypoint();
     } else if (a == FS_TARGET) {
+      if (_task->kidBlock()) return;
       // Kind 0 (a place): the coordinates were snapshotted out of the message
       // text, so there is no contact to keep re-resolving them from.
       _task->setTargetNow(0, nullptr, _nav_lat, _nav_lon,
@@ -803,7 +805,7 @@ class MessagesScreen : public UIScreen {
   // Alerts don't show over the keyboard, so there its field label says it.
   void afterSend(bool ok) {
     if (!ok) {
-      if (_phase == KEYBOARD) _kb->prompt = TR("Not sent");
+      if (_phase == KEYBOARD) { _kb->prompt = TR("Not sent"); _kb->markVisible(); }
       else _task->showAlert(TR("Send failed"), 1500);
       return;
     }
@@ -1694,6 +1696,28 @@ public:
   uint8_t chUnread(uint8_t channel_idx) const { return _history.chUnread(channel_idx); }
   bool chUnreadOverflow(uint8_t channel_idx) const { return _history.chUnreadOverflow(channel_idx); }
 
+  void refreshAfterKidOff() {
+    if (_phase != CHANNEL_PICK) return;
+    int keep_ch = (_channel_sel >= 0 && _channel_sel < _num_channels) ? _channel_indices[_channel_sel] : -1;
+    buildChannelList();
+    int found = -1;
+    if (keep_ch >= 0) {
+      for (int i = 0; i < _num_channels; i++) {
+        if (_channel_indices[i] == keep_ch) { found = i; break; }
+      }
+    }
+    if (found >= 0) {
+      _channel_sel = found;
+    } else {
+      _ctx_menu.active = false;
+      _pin_picker_active = false;
+      _delete_pick_active = false;
+      _scope_pick_active = false;
+      if (_channel_sel > _num_channels) _channel_sel = _num_channels;
+    }
+    if (_channel_scroll > _channel_sel) _channel_scroll = _channel_sel;
+  }
+
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
     display.setColor(UIColor::primary_txt);
@@ -1880,9 +1904,14 @@ public:
         }
         // Too long for what it adds (the keyboard's "N over" says by how much): it
         // would be cut short, or refused, so it stays on the keyboard.
-        if ((int)strlen(expanded) > msgtext::limit(_sending_to_channel, _task->getNodePrefs())) return true;
+        if ((int)strlen(expanded) > msgtext::limit(_sending_to_channel, _task->getNodePrefs())) {
+          _kb->markVisible();
+          return true;
+        }
         bool ok = sendText(expanded);
         afterSend(ok);
+      } else {
+        _kb->markVisible();
       }
     }
     return true;

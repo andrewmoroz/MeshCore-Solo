@@ -498,14 +498,21 @@ public:
     if (c == KEY_UP)   { _sel = (_sel > 0) ? _sel - 1 : total - 1; return true; }
     if (c == KEY_DOWN) { _sel = (_sel < total - 1) ? _sel + 1 : 0; return true; }
     if (c == KEY_ENTER) {
-      if (_sel == n)          { markHere(); _mark_from_list = _mode != LIST || _kb_active; }
-      else if (_sel == n + 1) openAddForm();
-      else                    openNav();   // a waypoint / Trail-start row
+      if (_sel == n) {
+        if (_task->kidBlock()) return true;
+        markHere(); _mark_from_list = _mode != LIST || _kb_active;
+      } else if (_sel == n + 1) {
+        if (_task->kidBlock()) return true;
+        openAddForm();
+      } else {
+        openNav();   // a waypoint / Trail-start row
+      }
       return true;
     }
     // Rename/Delete/Send/Locator apply to saved waypoints only — not Trail-start or Add.
     if (c == KEY_CONTEXT_MENU && !selIsStart() && _sel < n &&
         wpIndex() >= 0 && wpIndex() < _task->waypoints().count()) {
+      if (_task->kidBlock()) return true;
       _ctx_wp = _task->waypoints().at(wpIndex());
       _ctx.begin(TR("Waypoint"), 4);
       _ctx.addItem(TR("Rename"));

@@ -52,6 +52,10 @@ public:
   // Resolve the configured target's display name (channel name or contact name).
   void currentTargetName(char* buf, int n) {
     if (!_prefs) { textfit::copy(buf, n, TR("none")); return; }
+    if (_task->kidModeActive() && !_task->core().live_share.kidTargetAllowed()) {
+      textfit::copy(buf, n, TR("Disabled"));
+      return;
+    }
     if (_prefs->loc_share_target_type == 0) {
       ChannelDetails ch;
       if (the_mesh.getChannel(_prefs->loc_share_channel_idx, ch) && ch.name[0])
@@ -71,7 +75,7 @@ public:
         snprintf(buf, n, "%s", (_prefs && _prefs->track_shared_loc) ? "ON" : "OFF");
         break;
       case K_AUTO:
-        snprintf(buf, n, "%s", (_prefs && _prefs->loc_share_enabled) ? "ON" : "OFF");
+        snprintf(buf, n, "%s", _task->core().live_share.isActive() ? "ON" : "OFF");
         break;
       case K_DURATION:
         snprintf(buf, n, "%u h", (unsigned)(NodePrefs::locShareDurationMins(_prefs ? _prefs->loc_share_duration_idx : 0) / 60));
@@ -228,6 +232,7 @@ public:
     }
     if (c == KEY_UP)   { moveSel(-1); return true; }
     if (c == KEY_DOWN) { moveSel(+1); return true; }
+    if (((keyIsPrev(c) || keyIsNext(c) || c == KEY_ENTER)) && _task->kidBlock()) return true;
     if (keyIsPrev(c))  { activate(-1, false); return true; }
     if (keyIsNext(c))  { activate(+1, false); return true; }
     if (c == KEY_ENTER) { activate(+1, true); return true; }

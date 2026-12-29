@@ -235,6 +235,7 @@ void UITask::begin(DisplayDriver* display_drv, SensorManager* sensors, NodePrefs
   _core = new UiCore();
   _core->begin(node_prefs, sensors, this);
   _core->flow.keepHistory();   // the map's recent packets, to play again
+  mapInitNetRelease();
   coverageBegin();             // MatterMap recording: only if turned on in Settings
   {  // history kept on the SD card: back into the ring, then every new entry to it
     int hk = lvport::loadHistKeep();
@@ -287,7 +288,7 @@ void UITask::begin(DisplayDriver* display_drv, SensorManager* sensors, NodePrefs
   applyDisplayPrefs();   // a slider percentage overrides the level main.cpp set
   { char c[24]; lvport::crashSummary(c, sizeof(c)); }   // the dump in flash read now (~45 ms), not on the first Diagnostics
   showHome();
-  if (pinSet()) lockScreen();   // a reboot doesn't get round the PIN
+  if (screenUnlockNeedsPin()) lockScreen();   // a reboot doesn't get round the PIN
   showSplash();                // over both; fades out by itself
   if (s_crash_file[0]) {
     char t[80];
@@ -300,6 +301,7 @@ MyMesh::Listener* UITask::meshListener() { return _core; }
 
 // The USER button's hold: sound on / off, out of Auto and back to it.
 void UITask::toggleMute() {
+  if (kidBlock()) return;
 #ifdef PIN_BUZZER
   if (!_prefs) return;
   soundctl::toggle(_prefs, _buzzer, isClientConnected());
@@ -444,8 +446,10 @@ void UITask::pollButtons() {
   else if (wake_now) wake();
   else if (sleep_now) sleep();
   else if (btn_hold && millis() - _ui_started_ms < 8000) {   // held in the first 8 s: CLI rescue, as on the L1
-    the_mesh.enterCLIRescue();
-    showToast(TR("CLI rescue on the USB serial"), 4000);
+    if (!kidBlock()) {
+      the_mesh.enterCLIRescue();
+      showToast(TR("CLI rescue on the USB serial"), 4000);
+    }
   }
   else if (btn_hold) mute_armed = true;
   else if (mute) toggleMute();
@@ -529,9 +533,11 @@ void UITask::pollScreen() {
     refreshBattCurve();
     if (quickPanelOpen()) quickPanelRefresh();
   }
+  if (_screen == SCR_HOME) homeSwipePoll();
   if (sosViewOpen()) sosPoll();
   else if (locked()) lockPoll();
-  else if (_screen == SCR_HOME) { homeSwipePoll(); homeMapLoop(); }
+  else if (ringOpen()) {}   // ring covers Home/Gallery: block background map/decode behind ring
+  else if (_screen == SCR_HOME) { if (!_nav_overlay) homeMapLoop(); }
   else if (_screen == SCR_GALLERY) galleryTick();
   if ((_screen == SCR_NEARBY || _screen == SCR_NODE) && _next_nearby.due(_scanning ? 250 : 2000)) {
     // Scan results trickle in over a few seconds: poll fast while scanning.
@@ -544,8 +550,8 @@ void UITask::pollScreen() {
     }
   }
   fillTick();
-  if (_screen == SCR_MAP) mapLoop();
-  if (_screen == SCR_WIFI) pollWifiScan();
+  if (_screen == SCR_MAP && !locked()) mapLoop();
+  if (_screen == SCR_WIFI && !locked()) pollWifiScan();
   if (_screen == SCR_STORAGE) pollStorage();
   if (_screen == SCR_ADMIN) adminPoll();
   neighboursPoll(*_core, _prefs && _prefs->units_imperial);
@@ -646,6 +652,7 @@ void UITask::sleep() {
   flashlightClose();
   bannerDismiss();
   if (sosViewOpen()) sosViewClose();
+  clearSessionSecrets();
   if (_toast) {   // same: the toast's timer won't run while asleep
     if (_toast_timer) lv_timer_pause(_toast_timer);
     lv_anim_delete(_toast, NULL);
@@ -654,7 +661,10 @@ void UITask::sleep() {
   if (_display) _display->turnOff();
   prefsSaveSoon(0);   // nothing to stall now
   lvport::powerSave(true, _tap_wake);
-  if ((_prefs && _prefs->auto_lock) || pinSet()) lockScreen();   // Lock screen, or a screen PIN
+  if (!locked() && ((_prefs && _prefs->auto_lock) || screenUnlockNeedsPin())) {
+    _locked_by_sleep = true;
+    lockScreen();   // Lock screen, or a screen PIN
+  }
 }
 
 void UITask::wake() {
@@ -665,6 +675,7 @@ void UITask::wake() {
   if (_display) _display->turnOn();   // dark until the frame below is on the panel
   refreshStatusBar();
   if (_screen == SCR_HOME) refreshHome();
+  if (_screen == SCR_MAP && _map_live_paused && !locked() && !wifiAnyUser()) { mapLiveBegin(); layoutMap(); }
   if (_screen == SCR_THREAD) { if (locked()) refreshThread(); else reopenThreadIfUnread(); }   // locked: on unlocking
   if (_core->sos.acked()) sosLive();   // who answered, and what: it mustn't be missed
   lv_obj_invalidate(lv_screen_active());
@@ -682,12 +693,14 @@ void UITask::drainCoreEvents() {
       onMessageArrived(ev);
       break;
     case UiEventType::SosSent:
+      if (kidModeActive()) break;
       if (ev.flag) {
         sosOpen();
         playMelody(soundctl::MEL_ARRIVE);
       }
       break;
     case UiEventType::SosAcked:
+      if (kidModeActive()) break;
       sosOpen();
       playMelody(ev.flag ? soundctl::MEL_ALARM : soundctl::MEL_ARRIVE);
       break;
@@ -707,6 +720,7 @@ void UITask::drainCoreEvents() {
 #endif
       break;
     case UiEventType::SosTrialOver:
+      if (kidModeActive()) break;
       showToast(TR("SOS test: no answer"), 5000);
       break;
     case UiEventType::SosHeard: {
@@ -864,6 +878,12 @@ void UITask::bannerOpen() {
 
 // The sound of the message's own conversation.
 void UITask::notifyMessage(const UiEvent& ev) {
+  if (kidModeActive()) {
+    const bool ok = ev.kind == UIEventType::channelMessage
+        ? _core->kidChannelAllowed(ev.idx)
+        : _core->kidDmAllowed();
+    if (!ok) return;
+  }
   if (ev.kind == UIEventType::contactMessage && ev.flag) {   // the sender's alert / melody overrides
     memcpy(_notif_dm_prefix, ev.key, 4);
     _notif_dm_valid = true;
@@ -873,6 +893,12 @@ void UITask::notifyMessage(const UiEvent& ev) {
 }
 
 void UITask::onMessageArrived(const UiEvent& ev) {
+  if (kidModeActive()) {
+    const bool ok = ev.kind == UIEventType::channelMessage
+        ? _core->kidChannelAllowed(ev.idx)
+        : _core->kidDmAllowed();
+    if (!ok) return;
+  }
   notifyMessage(ev);
   // The banner: the name from the event, the text from the newest history entry.
   const char* text = "";
@@ -1130,9 +1156,9 @@ void UITask::refreshStatusBar() {
 #endif
   if (_prefs && _prefs->advert_auto_interval_sec > 0) icons[n++] = { UI_SYMBOL_RADIO, theme::ACCENT };
   if (_core->trail.isActive()) icons[n++] = { UI_SYMBOL_ROUTE, theme::ACCENT };
-  if (_prefs && _prefs->loc_share_enabled) icons[n++] = { UI_SYMBOL_PIN, theme::ACCENT };
+  if (_core->live_share.isActive()) icons[n++] = { UI_SYMBOL_PIN, theme::ACCENT };
   if (the_mesh.repeating()) icons[n++] = { LV_SYMBOL_LOOP, theme::ACCENT };
-  if (_prefs && _prefs->locator_enabled && _prefs->locator_has_target) icons[n++] = { UI_SYMBOL_FLAG, theme::ACCENT };
+  if (_core->locator.isActive()) icons[n++] = { UI_SYMBOL_FLAG, theme::ACCENT };
   char sig[sizeof(_status_sig)];
   int o = 0;
   for (int i = 0; i < n && o < (int)sizeof(sig) - 12; i++) o += snprintf(sig + o, sizeof(sig) - o, "%s%lx", icons[i].sym, (unsigned long)icons[i].col);
@@ -1159,6 +1185,10 @@ void UITask::statusBarSync() {
 }
 
 void UITask::setGps(bool on) {
+  if (kidBlock()) {
+    if (quickPanelOpen()) quickPanelRefresh();
+    return;
+  }
   if (!_core->setGpsEnabled(on, false)) { showToast(TR("No GPS on this device")); return; }
   prefsSave();   // written on leaving the screen, as the other switches
   refreshStatusBar();
@@ -1287,6 +1317,7 @@ uint16_t* UITask::shotSent(bool& fresh) {
 
 // The screen, written to the card as a 24-bit BMP: /sdcard/screenshots/scr_NNNN.bmp.
 void UITask::takeScreenshot() {
+  if (kidBlock()) return;
   if (!lvport::mountStorage()) { showToast(TR("No SD card")); return; }
   mkdir(SD_ROOT, 0777);   // the sim's MEMFS may not have it yet (the card: fails, harmless)
   mkdir(SD_ROOT "/screenshots", 0777);
@@ -1380,6 +1411,7 @@ void UITask::showToast(const char* text, uint32_t ms) {
 static void onBack(lv_event_t* e) { (void)e; s_ui->back(); }
 
 static uint32_t s_wifi_test_ms = 0;   // Settings > WiFi checking a just-saved network (WifiScreen.h)
+static char s_wifi_test_ssid[33], s_wifi_test_pass[65];
 
 namespace home { static void leave(); }   // HomeScreen.h
 
@@ -1446,6 +1478,7 @@ int UITask::fillPending() const {
 
 #include "NodeViz.h"   // the node detail's rose and path (newScreen() drops its card)
 static void mapObjsForget();   // RouteMap.h: the map's own objects, gone with its screen
+static void areaObjsForget();  // MapAreas.h: area-select overlay objects, gone with the map screen
 
 // A fresh screen below the status bar, loaded in place of the current one;
 // returns its content area (flex column). The old screen is deleted
@@ -1465,15 +1498,30 @@ lv_obj_t* UITask::newScreen(const char* title, bool with_back) {
   nodeviz::s_card = nullptr;
   _scan_overlay = _scan_list = _scan_status = nullptr;   // the popup went with the old screen
   _map_area = _map_marks = _map_me = _map_zoom_lbl = _map_hint = _map_dl_pill = _map_center_btn = nullptr;
+  if (_screen != SCR_MAP) _map_live_paused = false;
   mapObjsForget();
+  areaObjsForget();
   _dl_overlay = _dl_info = _dl_sub = _dl_start_lbl = _dl_job_row = _dl_job_lbl = nullptr;
   _nav_bar = _nav_title = _nav_info = _nav_clear = nullptr;
+  if (_nav_ta) lv_textarea_set_text(_nav_ta, "");
   _nav_overlay = _nav_ta = _nav_kb = _nav_del_lbl = _nav_rec = _nav_avg_pill = nullptr;
+  _kid_pin_open = false;
+  _pin_setup_open = false;
+  _kid_enable_after_pin = false;
+  if (!locked()) clearPinBuffers();
+  cancelRebuildSoon();
   _nav_trail_lbl = _nav_trail_btn = _nav_reset_lbl = _nav_share_lbl = _nav_share_btn = _nav_tb_btn = nullptr;
+  if (_wifi_pass) lv_textarea_set_text(_wifi_pass, "");
   _wifi_ssid = _wifi_pass = _wifi_kb = _wifi_list = _wifi_status = nullptr;
-  if ((_wifi_scanning || s_wifi_test_ms) && !wifiInUse()) lvport::netEnd();   // left mid-scan / check: the radio goes off
-  _wifi_scanning = false;
-  s_wifi_test_ms = 0;
+  cancelWifiScanAndTest();   // left mid-scan / check: zero test pass & turn radio off once idle
+  storeview::stopWalk();   // leaving Storage via any path (back, Home, kidEvict) closes open DIR handles
+  galleryDetachView();     // detach screenshot viewer before old screen's deferred delete
+  radioDetach();           // clear static frequency popup pointers before old screen's deferred delete
+  adminDetach();           // clear admin password field & static pointers before old screen's deferred delete
+  chanDetach();            // clear channel passphrase field & static pointers before old screen's deferred delete
+#if FEAT_SD_BACKUP
+  backupDetach();          // zero & free decrypted backup plaintext when leaving Backup via any path
+#endif
   _ota_status = _ota_bar = _ota_btn = _ota_btn_lbl = nullptr;
   for (lv_obj_t*& t : _map_tiles) t = nullptr;
   lv_obj_t* prev = _scr;
@@ -2012,5 +2060,132 @@ extern "C" EMSCRIPTEN_KEEPALIVE int sim_ui_show(const char* name) {
   else if (!strcmp(name, "channel")) u.openChannel(0);
   else return 0;
   return 1;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_wifi_in_use() { return s_ui && s_ui->simWifiInUse(); }
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_wifi_test_active() { return s_wifi_test_ms != 0; }
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_doze_ok() { return s_ui && s_ui->simDozeOk(); }
+extern "C" EMSCRIPTEN_KEEPALIVE uint8_t sim_bot_ch_slot() { return botcfg::s_ch_slot; }
+extern "C" EMSCRIPTEN_KEEPALIVE void sim_bot_set_slot(uint8_t s) { botcfg::s_ch_slot = s; }
+extern "C" EMSCRIPTEN_KEEPALIVE int  sim_net_radio() { return lvport::netRadio(); }
+extern "C" EMSCRIPTEN_KEEPALIVE void sim_wifi_forget(int idx) { if (s_ui) s_ui->forgetSavedWifi(idx); else lvport::forgetWifi(idx); }
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_wifi_secrets_clean() {
+  for (char c : s_wifi_test_pass) if (c) return false;
+  for (const auto& w : lvport::s_nets_kept) {
+    for (char c : w.ssid) if (c) return false;
+    for (char c : w.pass) if (c) return false;
+  }
+  const int n = lvport::wifiSavedCount();
+  for (int i = n; i < lvport::WIFI_SAVED_MAX; i++) {
+    for (char c : lvport::s_nets[i].ssid) if (c) return false;
+    for (char c : lvport::s_nets[i].pass) if (c) return false;
+  }
+  if (n == 0 && mapview::s_dl.liveOn()) return false;
+  if (!mapview::s_dl.liveOn() && !mapview::s_dl.livePassZero()) return false;
+  return true;
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_live_pass_zero() {
+  return mapview::s_dl.livePassZero();
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_freeze_retry_probe() {
+  lv_obj_t* scr = lv_screen_active();
+  if (!scr) return false;
+  auto countTimers = []() {
+    int n = 0;
+    for (lv_timer_t* t = lv_timer_get_next(nullptr); t; t = lv_timer_get_next(t)) n++;
+    return n;
+  };
+  const int before = countTimers();
+  lv_obj_t* ov = lv_obj_create(scr);
+  lv_obj_add_event_cb(ov, freeze::ownerDeleted, LV_EVENT_DELETE, NULL);
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, ov);
+  lv_anim_set_values(&a, 0, 10);
+  lv_anim_set_duration(&a, 200);
+  lv_anim_start(&a);
+  freeze::take(ov);
+  const bool first_armed = freeze::s_retry != nullptr;
+  const int after_first = countTimers();
+  freeze::take(ov);   // second take while moving must delete prior s_retry instead of leaking it
+  const bool second_armed = freeze::s_retry != nullptr;
+  const int after_second = countTimers();
+  lv_anim_delete(ov, NULL);
+  lv_obj_delete(ov);
+  const int after_clean = countTimers();
+  return first_armed && second_armed && after_first == before + 1 &&
+         after_second == before + 1 && after_clean == before && freeze::s_retry == nullptr;
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_backup_seed_and_check_open(const char* pw) {
+#if FEAT_SD_BACKUP
+  using namespace bkview;
+  if (s_pass) lv_textarea_set_text(s_pass, pw ? pw : "");
+  return s_pass && strcmp(lv_textarea_get_text(s_pass), pw ? pw : "") == 0;
+#else
+  (void)pw;
+  return false;
+#endif
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_backup_seed_inner(const char* text) {
+#if FEAT_SD_BACKUP
+  using namespace bkview;
+  dropOpened();
+  const size_t len = strlen(text);
+  if (!s_text.reserve(len + 1)) return false;
+  memcpy(s_text.p, text, len + 1);
+  s_text.n = len;
+  s_inner = s_text.p;
+  s_inner_len = len;
+  return true;
+#else
+  (void)text;
+  return false;
+#endif
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_backup_has_secrets() {
+#if FEAT_SD_BACKUP
+  using namespace bkview;
+  if (s_inner != nullptr || s_inner_len != 0) return true;
+  if (s_open_pw && lv_textarea_get_text(s_open_pw)[0] != '\0') return true;
+  if (s_pass && lv_textarea_get_text(s_pass)[0] != '\0') return true;
+  return false;
+#else
+  return false;
+#endif
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_chan_secret_seed(const char* sec) {
+  if (!chanview::s_secret) return false;
+  lv_textarea_set_text(chanview::s_secret, sec ? sec : "");
+  return strcmp(lv_textarea_get_text(chanview::s_secret), sec ? sec : "") == 0;
+}
+extern "C" EMSCRIPTEN_KEEPALIVE const char* sim_chan_secret_text() {
+  return chanview::s_secret ? lv_textarea_get_text(chanview::s_secret) : "";
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_nav_ta_seed(const char* pw) {
+  return s_ui && s_ui->simNavTaSeed(pw);
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_nav_overlay_open() {
+  return s_ui && s_ui->simNavOverlayOpen();
+}
+bool UITask::simOpenAdminPwPopup() {
+  if (!_core) return false;
+  _core->admin.simSetFieldForTest(&admin::SYSTEM_FIELDS[2]);
+  adminTextPopup("", false);
+  return _nav_ta != nullptr && lv_textarea_get_password_mode(_nav_ta);
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_open_admin_pw_popup() {
+  return s_ui && s_ui->simOpenAdminPwPopup();
+}
+extern "C" EMSCRIPTEN_KEEPALIVE int sim_gallery_shots_count() {
+  return gallery::s_n;
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_gallery_view_open() {
+  return gallery::s_view != nullptr;
+}
+extern "C" EMSCRIPTEN_KEEPALIVE bool sim_gallery_names_zero() {
+  for (int i = 0; i < gallery::SHOTS_MAX; i++)
+    for (size_t j = 0; j < sizeof(gallery::s_names[0]); j++)
+      if (gallery::s_names[i][j] != 0) return false;
+  return true;
 }
 #endif

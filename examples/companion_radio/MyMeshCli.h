@@ -37,6 +37,32 @@ bool MyMesh::cliCommand(const char* command, char* reply, int n) {
   if (_cli_batch) _batch_until = futureMillis(CLI_BATCH_IDLE_MS);
   // "batch on": the sets that follow are saved once, at "batch off" (or
   // CLI_BATCH_IDLE_MS after the last command). For a configurator's backup.
+  // Fail-closed remote LoRa CLI allowlist while Kid mode is active: keep USB-only
+  // errors for secret getters, permit only minimal non-sensitive diagnostics, and
+  // reject every mutator and privacy/location/metadata query over LoRa.
+  if (cliIsRemote() && kidmode::active(&_prefs)) {
+    const bool usb_secret_get =
+      strncmp(command, "get room.pw.", 12) == 0 ||
+      strcmp(command, "get wifi.pwd") == 0 ||
+      strncmp(command, "get wifi.net.", 13) == 0;
+    const bool safe_remote_diag =
+      strcmp(command, "ver") == 0 ||
+      strcmp(command, "board") == 0 ||
+      strcmp(command, "clock") == 0 ||
+      strcmp(command, "time") == 0 ||
+      strcmp(command, "get name") == 0 ||
+      strcmp(command, "get lock.kid") == 0 ||
+      strcmp(command, "get radio") == 0 ||
+      strcmp(command, "get freq") == 0 ||
+      strcmp(command, "get tx") == 0 ||
+      strcmp(command, "get af") == 0 ||
+      strcmp(command, "get dutycycle") == 0 ||
+      strcmp(command, "get tz.offset") == 0;
+    if (!usb_secret_get && !safe_remote_diag) {
+      snprintf(reply, n, "Error, only over USB or Bluetooth");
+      return true;
+    }
+  }
   if (strcmp(command, "batch on") == 0) {
     _cli_batch = true;
     _batch_until = futureMillis(CLI_BATCH_IDLE_MS);
@@ -104,6 +130,7 @@ bool MyMesh::cliCommand(const char* command, char* reply, int n) {
     return true;
   }
   if (strncmp(command, "set pin ", 8) == 0) {
+    if (cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
     char* end;
     uint32_t pin = (uint32_t)strtoul(&command[8], &end, 10);
     if (end == &command[8] || *end || (pin != 0 && (pin < 100000 || pin > 999999))) {
@@ -117,6 +144,7 @@ bool MyMesh::cliCommand(const char* command, char* reply, int n) {
     return true;
   }
   if (strcmp(command, "get pin") == 0) {
+    if (cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
     if (_prefs.ble_pin) snprintf(reply, n, "> %06lu", (unsigned long)_prefs.ble_pin);
     else snprintf(reply, n, "> 0 (random each start)");
     return true;
@@ -152,19 +180,26 @@ bool MyMesh::cliCommand(const char* command, char* reply, int n) {
 #ifdef ENABLE_WIFI_INTERFACE
   // The app over WiFi (upstream's commands; applied at the next start).
   if (strncmp(command, "set wifi.ssid ", 14) == 0) {
+    if (cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
     StrHelper::strncpy(_prefs.wifi_ssid, &command[14], sizeof(_prefs.wifi_ssid));
     savePrefs();
     snprintf(reply, n, "> wifi.ssid is now %s (set wifi.pwd too, then reboot)", _prefs.wifi_ssid);
     return true;
   }
   if (strncmp(command, "set wifi.pwd ", 13) == 0) {
+    if (cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
     StrHelper::strncpy(_prefs.wifi_pwd, &command[13], sizeof(_prefs.wifi_pwd));
     savePrefs();
     snprintf(reply, n, "> wifi.pwd updated (reboot to apply)");
     return true;
   }
-  if (strcmp(command, "get wifi.pwd") == 0) { snprintf(reply, n, "> %s", _prefs.wifi_pwd); return true; }
+  if (strcmp(command, "get wifi.pwd") == 0) {
+    if (!commandTrusted()) { snprintf(reply, n, "Error, over USB only"); return true; }
+    snprintf(reply, n, "> %s", _prefs.wifi_pwd);
+    return true;
+  }
   if (strcmp(command, "set wifi.clear") == 0) {
+    if (cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
     _prefs.wifi_ssid[0] = 0;
     _prefs.wifi_pwd[0] = 0;
     savePrefs();
@@ -176,6 +211,7 @@ bool MyMesh::cliCommand(const char* command, char* reply, int n) {
     return true;
   }
   if (strncmp(command, "set wifi.enabled ", 17) == 0) {
+    if (cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
     _prefs.wifi_enabled = atoi(&command[17]) ? 1 : 0;
     savePrefs();
     snprintf(reply, n, "> wifi.enabled is now %d (reboot to apply)", _prefs.wifi_enabled);
@@ -200,13 +236,17 @@ bool MyMesh::cliCommand(const char* command, char* reply, int n) {
     char pw[16];
     const int i = command[11] ? atoi(&command[12]) : 0;
     const int count = roomPasswordAt(i - 1, key, pw, sizeof(pw));
-    if (!command[11]) snprintf(reply, n, "> %d", count);
+    if (!command[11]) {
+      if (cliIsRemote()) snprintf(reply, n, "Error, only over USB or Bluetooth");
+      else snprintf(reply, n, "> %d", count);
+    }
     else if (!commandTrusted()) snprintf(reply, n, "Error, over USB only");
     else if (i < 1 || i > count) snprintf(reply, n, "Error, room.pw.<1-%d>", count);
     else snprintf(reply, n, "> %02x%02x%02x%02x,%s", key[0], key[1], key[2], key[3], pw);
     return true;
   }
   if (strncmp(command, "set room.pw ", 12) == 0) {
+    if (cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
     uint8_t key[4];
     char hex[9];
     snprintf(hex, sizeof(hex), "%s", &command[12]);
@@ -224,7 +264,7 @@ bool MyMesh::cliCommand(const char* command, char* reply, int n) {
     char* end;
     double v = strtod(&command[8], &end);
     bool lat = command[6] == 't';
-    if (end == &command[8] || *end || (lat ? (v < -90 || v > 90) : (v < -180 || v > 180))) { snprintf(reply, n, "Error, bad coordinate"); return true; }
+    if (end == &command[8] || *end || !(lat ? (v >= -90 && v <= 90) : (v >= -180 && v <= 180))) { snprintf(reply, n, "Error, bad coordinate"); return true; }
     (lat ? sensors.node_lat : sensors.node_lon) = v;
     savePrefs();
     snprintf(reply, n, "OK");
@@ -297,10 +337,10 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
     char* p = (char*)&command[10];   // "freq,bw,sf,cr" (strtof: no float scanf on every libc)
     float freq = strtof(p, &p);
     float bw = *p == ',' ? strtof(p + 1, &p) : 0;
-    int sf = *p == ',' ? (int)strtol(p + 1, &p, 10) : 0;
-    int cr = *p == ',' ? (int)strtol(p + 1, &p, 10) : 0;
-    if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f) {
-      _prefs.freq = freq; _prefs.bw = bw; _prefs.sf = sf; _prefs.cr = cr;
+    long sf = *p == ',' ? strtol(p + 1, &p, 10) : 0;
+    long cr = *p == ',' ? strtol(p + 1, &p, 10) : 0;
+    if (!*p && freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f) {
+      _prefs.freq = freq; _prefs.bw = bw; _prefs.sf = (uint8_t)sf; _prefs.cr = (uint8_t)cr;
       savePrefs();
       applyRepeaterRadio();   // at once, as CMD_SET_RADIO_PARAMS does
       snprintf(reply, n, "OK");
@@ -322,10 +362,10 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
     char* p = (char*)&command[19];
     float freq = strtof(p, &p);
     float bw = *p == ',' ? strtof(p + 1, &p) : 0;
-    int sf = *p == ',' ? (int)strtol(p + 1, &p, 10) : 0;
-    int cr = *p == ',' ? (int)strtol(p + 1, &p, 10) : 0;
-    if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f) {
-      _prefs.repeater_freq = freq; _prefs.repeater_bw = bw; _prefs.repeater_sf = sf; _prefs.repeater_cr = cr;
+    long sf = *p == ',' ? strtol(p + 1, &p, 10) : 0;
+    long cr = *p == ',' ? strtol(p + 1, &p, 10) : 0;
+    if (!*p && freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f) {
+      _prefs.repeater_freq = freq; _prefs.repeater_bw = bw; _prefs.repeater_sf = (uint8_t)sf; _prefs.repeater_cr = (uint8_t)cr;
       savePrefs();
       applyRepeaterRadio();
       snprintf(reply, n, "OK");
@@ -340,7 +380,7 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
   if (strncmp(command, "set af ", 7) == 0) {
     char* end;
     float af = strtof(&command[7], &end);
-    if (end == &command[7] || !(af >= 0 && af <= 9)) snprintf(reply, n, "ERROR: af must be 0-9");
+    if (end == &command[7] || *end || !(af >= 0 && af <= 9)) snprintf(reply, n, "ERROR: af must be 0-9");
     else { _prefs.airtime_factor = af; savePrefs(); snprintf(reply, n, "OK"); }
     return true;
   }
@@ -390,6 +430,7 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
     return true;
   }
   if (strcmp(command, "set ble.name") == 0 || strncmp(command, "set ble.name ", 13) == 0) {
+    if (cliIsRemote()) { snprintf(reply, n, "Error, only over USB or Bluetooth"); return true; }
     const char* name = command[12] ? &command[13] : "";   // empty: back to the default
     if (*name && !AdvertDataParser::isValidName(name)) { snprintf(reply, n, "Error, bad chars"); return true; }
     textfit::copy(_prefs.ble_name, sizeof(_prefs.ble_name), name);
@@ -401,7 +442,7 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
   if (strncmp(command, "set adc.multiplier ", 19) == 0) {
     char* end;
     float mult = strtof(&command[19], &end);
-    if (end == &command[19] || !(mult >= 0.0f && mult <= 10.0f)) snprintf(reply, n, "Error, must be from 0 to 10");
+    if (end == &command[19] || *end || !(mult >= 0.0f && mult <= 10.0f)) snprintf(reply, n, "Error, must be from 0 to 10");
     else if (!board.setAdcMultiplier(mult)) snprintf(reply, n, "Error: unsupported");
     else {
       _prefs.adc_multiplier = mult;
@@ -423,8 +464,9 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
     return true;
   }
   if (strncmp(command, "set dutycycle ", 14) == 0) {
-    float dc = atof(&command[14]);
-    if (!(dc >= 1 && dc <= 100)) {   // written so "nan" fails too
+    char* end;
+    float dc = strtof(&command[14], &end);
+    if (end == &command[14] || *end || !(dc >= 1 && dc <= 100)) {   // written so "nan" fails too
       snprintf(reply, n, "ERROR: dutycycle must be 1-100");
       return true;
     }
@@ -436,7 +478,10 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
   }
   if (strcmp(command, "get int.thresh") == 0) { snprintf(reply, n, "> %d", (int)_prefs.interference_threshold); return true; }
   if (strncmp(command, "set int.thresh ", 15) == 0) {
-    _prefs.interference_threshold = (uint8_t)constrain(atoi(&command[15]), 0, 255);
+    char* end;
+    long v = strtol(&command[15], &end, 10);
+    if (end == &command[15] || *end || v < 0 || v > 255) { snprintf(reply, n, "Error, must be 0-255"); return true; }
+    _prefs.interference_threshold = (uint8_t)v;
     savePrefs();
     snprintf(reply, n, "OK");
     return true;
@@ -464,9 +509,10 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
     return true;
   }
   if (strncmp(command, "set tx ", 7) == 0) {
-    int p = atoi(&command[7]);
-    if (p < MIN_LORA_TX_POWER || p > MAX_LORA_TX_POWER) { snprintf(reply, n, "Error, must be %d to %d", MIN_LORA_TX_POWER, MAX_LORA_TX_POWER); return true; }
-    radio_driver.setTxPower(p);
+    char* end;
+    long p = strtol(&command[7], &end, 10);
+    if (end == &command[7] || *end || p < MIN_LORA_TX_POWER || p > MAX_LORA_TX_POWER) { snprintf(reply, n, "Error, must be %d to %d", MIN_LORA_TX_POWER, MAX_LORA_TX_POWER); return true; }
+    radio_driver.setTxPower((int)p);
     _prefs.tx_power_dbm = radio_driver.getTxPower();   // what the radio applied (see CMD_SET_RADIO_TX_POWER)
     if (_prefs.tx_apc) applyApc();                       // the new APC ceiling
     savePrefs();
@@ -475,8 +521,9 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
   }
   if (strcmp(command, "get rxdelay") == 0) { snprintf(reply, n, "> %s", StrHelper::ftoa(_prefs.rx_delay_base)); return true; }
   if (strncmp(command, "set rxdelay ", 12) == 0) {
-    float d = atof(&command[12]);
-    if (!(d >= 0 && d <= 20.0f)) snprintf(reply, n, "Error, must be 0-20");
+    char* end;
+    float d = strtof(&command[12], &end);
+    if (end == &command[12] || *end || !(d >= 0 && d <= 20.0f)) snprintf(reply, n, "Error, must be 0-20");
     else { _prefs.rx_delay_base = d; savePrefs(); snprintf(reply, n, "OK"); }
     return true;
   }
@@ -484,8 +531,10 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
   if (strcmp(command, "get direct.txdelay") == 0) { snprintf(reply, n, "> %s", StrHelper::ftoa3(_prefs.direct_tx_delay_factor)); return true; }
   if (strncmp(command, "set txdelay ", 12) == 0 || strncmp(command, "set direct.txdelay ", 19) == 0) {
     const bool direct = command[4] == 'd';
-    float f = atof(&command[direct ? 19 : 12]);
-    if (!(f >= 0 && f <= 2.0f)) { snprintf(reply, n, "Error, must be 0-2"); return true; }
+    const char* arg = &command[direct ? 19 : 12];
+    char* end;
+    float f = strtof(arg, &end);
+    if (end == arg || *end || !(f >= 0 && f <= 2.0f)) { snprintf(reply, n, "Error, must be 0-2"); return true; }
     (direct ? _prefs.direct_tx_delay_factor : _prefs.tx_delay_factor) = f;
     savePrefs();
     snprintf(reply, n, "OK");
@@ -493,22 +542,28 @@ bool MyMesh::cliRadioCommand(const char* command, char* reply, int n) {
   }
   if (strcmp(command, "get agc.reset.interval") == 0) { snprintf(reply, n, "> %d", _prefs.agc_reset_interval * 4); return true; }
   if (strncmp(command, "set agc.reset.interval ", 23) == 0) {
-    int secs = constrain(atoi(&command[23]), 0, 255 * 4);
-    _prefs.agc_reset_interval = (uint8_t)(secs / 4);
+    char* end;
+    long v = strtol(&command[23], &end, 10);
+    if (end == &command[23] || *end || v < 0 || v > 255 * 4) { snprintf(reply, n, "Error, must be 0-%d", 255 * 4); return true; }
+    _prefs.agc_reset_interval = (uint8_t)(v / 4);
     savePrefs();
     snprintf(reply, n, "OK - interval rounded to %d", _prefs.agc_reset_interval * 4);
     return true;
   }
   if (strcmp(command, "get path.hash.mode") == 0) { snprintf(reply, n, "> %d", (int)_prefs.path_hash_mode); return true; }
   if (strncmp(command, "set path.hash.mode ", 19) == 0) {
-    int m = atoi(&command[19]);
-    if (m < 0 || m > 2) snprintf(reply, n, "Error, must be 0,1, or 2");
+    char* end;
+    long m = strtol(&command[19], &end, 10);
+    if (end == &command[19] || *end || m < 0 || m > 2) snprintf(reply, n, "Error, must be 0,1, or 2");
     else { _prefs.path_hash_mode = (uint8_t)m; savePrefs(); snprintf(reply, n, "OK"); }
     return true;
   }
   if (strcmp(command, "get multi.acks") == 0) { snprintf(reply, n, "> %d", (int)_prefs.multi_acks); return true; }
   if (strncmp(command, "set multi.acks ", 15) == 0) {
-    _prefs.multi_acks = (uint8_t)constrain(atoi(&command[15]), 0, 1);
+    char* end;
+    long v = strtol(&command[15], &end, 10);
+    if (end == &command[15] || *end || v < 0 || v > 1) { snprintf(reply, n, "Error, must be 0 or 1"); return true; }
+    _prefs.multi_acks = (uint8_t)v;
     savePrefs();
     snprintf(reply, n, "OK");
     return true;

@@ -164,6 +164,11 @@ public:
   }
 
   bool handleInput(char c) {
+    if (_task->kidModeActive()) {
+      if (c == KEY_CANCEL) { _kb_active = false; _kb_field = -1; _mode = OFF; }
+      else _task->showKidLocked();
+      return true;
+    }
     if (_kb_active) {
       auto r = kb().handleInput(c);
       if (r == KeyboardWidget::DONE) {

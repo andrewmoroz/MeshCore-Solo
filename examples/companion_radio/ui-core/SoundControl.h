@@ -141,6 +141,7 @@ static bool buzzing(genericBuzzer& b) {
   if ((int32_t)(millis() - s_buzz_until) >= 0 || !b.isPlaying()) { s_buzz_until = 0; return false; }
   return true;
 }
+static void clearBuzz() { s_buzz_until = 0; }
 #endif
 
 // ── User melodies ─────────────────────────────────────────────────────────────

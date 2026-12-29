@@ -21,27 +21,62 @@ enum : uint8_t { B_MINUS, B_PLUS, B_DONE };
 
 }  // namespace botview
 
+static bool botTabRedacted(UITask* ui, const NodePrefs* p, int tab) {
+  if (!ui || !ui->kidModeActive() || !p) return false;
+  if (tab == botcfg::TAB_ROOM || tab == botcfg::TAB_DIRECT) return true;
+  if (tab == botcfg::TAB_CHANNEL) return !ui->core().kidChannelAllowed(*p->botCh(botcfg::s_ch_slot).idx);
+  return false;
+}
+
 static void onBotTab(lv_event_t* e) {
   s_ui->botTab((int)lv_buttonmatrix_get_selected_button((lv_obj_t*)lv_event_get_target(e)));
 }
 static void onBotRow(lv_event_t* e)    { s_ui->botRow((int)(uintptr_t)lv_event_get_user_data(e)); }
 static void onBotSwitch(lv_event_t* e) {
-  s_ui->botToggle((int)(uintptr_t)lv_event_get_user_data(e),
-                  lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  const int row = (int)(uintptr_t)lv_event_get_user_data(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    const bool redacted = botTabRedacted(s_ui, p, botview::s_tab);
+    uint8_t* fl = (p && row >= 0 && row < botcfg::rowCount(botview::s_tab)) ? botcfg::flag(p, botcfg::row(botview::s_tab, row).kind) : nullptr;
+    if (!redacted && fl && *fl) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->botToggle(row, lv_obj_has_state(sw, LV_STATE_CHECKED));
 }
 static void onBotScope(lv_event_t* e) {
-  s_ui->botToggle((int)(uintptr_t)lv_event_get_user_data(e),
-                  lv_buttonmatrix_get_selected_button((lv_obj_t*)lv_event_get_target(e)) == 1);
+  lv_obj_t* m = (lv_obj_t*)lv_event_get_target(e);
+  const int row = (int)(uintptr_t)lv_event_get_user_data(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    const bool redacted = botTabRedacted(s_ui, p, botview::s_tab);
+    uint8_t* fl = (p && row >= 0 && row < botcfg::rowCount(botview::s_tab)) ? botcfg::flag(p, botcfg::row(botview::s_tab, row).kind) : nullptr;
+    lv_buttonmatrix_set_button_ctrl(m, (!redacted && fl && *fl) ? 1 : 0, LV_BUTTONMATRIX_CTRL_CHECKED);
+    return;
+  }
+  s_ui->botToggle(row, lv_buttonmatrix_get_selected_button(m) == 1);
 }
 static void onBotCmd(lv_event_t* e) {
   s_ui->botCmd((int)(uintptr_t)lv_event_get_user_data(e), lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
 }
 static void onBotSlot(lv_event_t* e) {   // which channel bot the Channel tab shows
-  botcfg::s_ch_slot = (uint8_t)lv_buttonmatrix_get_selected_button((lv_obj_t*)lv_event_get_target(e)) ? 1 : 0;
+  lv_obj_t* m = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    lv_buttonmatrix_set_button_ctrl(m, botcfg::s_ch_slot, LV_BUTTONMATRIX_CTRL_CHECKED);
+    return;
+  }
+  botcfg::s_ch_slot = (uint8_t)lv_buttonmatrix_get_selected_button(m) ? 1 : 0;
   s_ui->botTab(botcfg::TAB_CHANNEL);
 }
 static void onBotGap(lv_event_t* e) {
-  s_ui->botGap((int)lv_buttonmatrix_get_selected_button((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* m = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    lv_buttonmatrix_set_button_ctrl(m, p ? p->bot_gap_idx : 0, LV_BUTTONMATRIX_CTRL_CHECKED);
+    return;
+  }
+  s_ui->botGap((int)lv_buttonmatrix_get_selected_button(m));
 }
 static void onBotPick(lv_event_t* e)   { s_ui->botPick((int)(uintptr_t)lv_event_get_user_data(e)); }
 static void onBotHour(lv_event_t* e)   { s_ui->botHour((uint8_t)(uintptr_t)lv_event_get_user_data(e)); }
@@ -119,7 +154,7 @@ void UITask::buildBot() {
   lv_obj_set_style_pad_row(body, 4, 0);
   NodePrefs* p = _prefs;
   if (!p) return;
-  uint16_t sent = the_mesh.botReplyCount();
+  uint16_t sent = kidModeActive() ? 0 : the_mesh.botReplyCount();
   if (sent > 0 && _header) {   // replies since boot
     lv_obj_t* c = label(_header, "", THEME_FONT_SMALL, theme::TEXT_MUTED);
     lv_label_set_text_fmt(c, TR("%u sent"), (unsigned)sent);
@@ -137,9 +172,13 @@ void UITask::buildBot() {
   lv_obj_t* g = group(list, nullptr);
 
   if (botcfg::isLog(s_tab)) {   // the replies, newest first: when and who, then what was asked and answered
-    const BotLog& log = the_mesh.botLog();
     lv_obj_set_style_pad_hor(g, theme::PAD, 0);
     lv_obj_set_style_pad_ver(g, 6, 0);
+    if (kidModeActive()) {
+      label(g, TR("Disabled"), THEME_FONT_BODY, theme::TEXT_MUTED);
+      return;
+    }
+    const BotLog& log = the_mesh.botLog();
     if (log.count() == 0) label(g, TR("No replies yet"), THEME_FONT_BODY, theme::TEXT_MUTED);
     for (int i = 0; i < log.count(); i++) {
       const BotLogEntry& e = log.at(i);
@@ -161,11 +200,12 @@ void UITask::buildBot() {
     return;
   }
 
+  const bool redacted = botTabRedacted(this, p, s_tab);
   for (int i = 0; i < botcfg::rowCount(s_tab); i++) {
     const botcfg::Row& r = botcfg::row(s_tab, i);
     uint8_t* fl = botcfg::flag(p, r.kind);
     if (fl && !botcfg::isScope(r.kind)) {
-      switchRow(g, i18n::tr(r.label), i18n::tr(r.hint), *fl, onBotSwitch, (void*)(uintptr_t)i);
+      switchRow(g, i18n::tr(r.label), i18n::tr(r.hint), redacted ? false : (*fl != 0), onBotSwitch, (void*)(uintptr_t)i);
       continue;
     }
     uint16_t* cmd_off = botcfg::cmdOff(p, r.kind);
@@ -187,7 +227,7 @@ void UITask::buildBot() {
     }
     if (fl) {
       static const char* SCOPE[] = { TRN("All"), TRN("Fav"), "" };
-      lv_obj_t* seg = segmented(row, SCOPE, *fl ? 1 : 0, 128, 32);
+      lv_obj_t* seg = segmented(row, SCOPE, (!redacted && *fl) ? 1 : 0, 128, 32);
       lv_obj_align(seg, LV_ALIGN_RIGHT_MID, -4, 0);
       lv_obj_add_event_cb(seg, onBotScope, LV_EVENT_VALUE_CHANGED, (void*)(uintptr_t)i);
       continue;
@@ -195,10 +235,22 @@ void UITask::buildBot() {
     // Value on the right; tap the row to change it.
     char val[48];
     int cap;
-    if (const char* t = botcfg::text(p, r.kind, cap)) snprintf(val, sizeof(val), "%s", botcfg::shownText(t, botcfg::isTrigger(r.kind)));
-    else if (r.kind == botcfg::CHANNEL) { if (!botcfg::channelName(p, val, sizeof(val))) textfit::copy(val, sizeof(val), TR("(pick one)")); }
-    else if (r.kind == botcfg::ROOM)    { if (!botcfg::roomName(p, val, sizeof(val))) textfit::copy(val, sizeof(val), TR("(pick one)")); }
-    else if (cmd_off) botcmd::shown(*cmd_off, botcfg::actionsOn(p, r.kind), val, sizeof(val));
+    if (const char* t = botcfg::text(p, r.kind, cap)) {
+      if (redacted) textfit::copy(val, sizeof(val), TR("Disabled"));
+      else snprintf(val, sizeof(val), "%s", botcfg::shownText(t, botcfg::isTrigger(r.kind)));
+    }
+    else if (r.kind == botcfg::CHANNEL) {
+      if (redacted) textfit::copy(val, sizeof(val), TR("Disabled"));
+      else if (!botcfg::channelName(p, val, sizeof(val))) textfit::copy(val, sizeof(val), TR("(pick one)"));
+    }
+    else if (r.kind == botcfg::ROOM) {
+      if (redacted) textfit::copy(val, sizeof(val), TR("Disabled"));
+      else if (!botcfg::roomName(p, val, sizeof(val))) textfit::copy(val, sizeof(val), TR("(pick one)"));
+    }
+    else if (cmd_off) {
+      if (redacted) textfit::copy(val, sizeof(val), TR("Disabled"));
+      else botcmd::shown(*cmd_off, botcfg::actionsOn(p, r.kind), val, sizeof(val));
+    }
     else if (botcfg::quietOff(p)) textfit::copy(val, sizeof(val), TR("Off"));
     else snprintf(val, sizeof(val), "%02d:00", botcfg::hour(p, r.kind));
     lv_obj_t* v = rowPick(row, val, botcfg::isHour(r.kind) ? 60 : cmd_off ? 80 : 150, onBotRow, (void*)(uintptr_t)i);
@@ -213,6 +265,7 @@ void UITask::botTab(int tab) {
 }
 
 void UITask::botToggle(int row, bool on) {
+  if (kidBlock()) { buildBot(); return; }
   if (!_prefs || row < 0 || row >= botcfg::rowCount(botview::s_tab)) return;
   uint8_t* fl = botcfg::flag(_prefs, botcfg::row(botview::s_tab, row).kind);
   if (!fl) return;
@@ -222,6 +275,7 @@ void UITask::botToggle(int row, bool on) {
 }
 
 void UITask::botGap(int idx) {
+  if (kidBlock()) { buildBot(); return; }
   if (!_prefs || idx < 0 || idx >= NodePrefs::BOT_GAP_COUNT) return;
   _prefs->bot_gap_idx = (uint8_t)idx;
   prefsSave();
@@ -230,6 +284,7 @@ void UITask::botGap(int idx) {
 // A command's switch in the Allowed popup: the mask is the row's the popup opened on.
 void UITask::botCmd(int id, bool on) {
   using namespace botview;
+  if (kidBlock()) { navClosePopup(); return; }
   if (!_prefs || s_row < 0 || s_row >= botcfg::rowCount(s_tab)) return;
   uint16_t* off = botcfg::cmdOff(_prefs, botcfg::row(s_tab, s_row).kind);
   if (!off || id < 0 || id >= botcmd::COUNT) return;
@@ -242,6 +297,7 @@ void UITask::botCmd(int id, bool on) {
 // Tap on a value row: its editor.
 void UITask::botRow(int row) {
   using namespace botview;
+  if (kidBlock()) return;
   NodePrefs* p = _prefs;
   if (!p || row < 0 || row >= botcfg::rowCount(s_tab)) return;
   s_row = row;
@@ -322,6 +378,7 @@ void UITask::botRow(int row) {
 
 void UITask::botTextDone(bool ok) {
   using namespace botview;
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (ok && _nav_ta && _prefs && s_row >= 0 && s_row < botcfg::rowCount(s_tab)) {
     int cap;
     char* t = botcfg::text(_prefs, botcfg::row(s_tab, s_row).kind, cap);
@@ -336,6 +393,7 @@ void UITask::botTextDone(bool ok) {
 
 void UITask::botPick(int idx) {
   using namespace botview;
+  if (kidBlock()) { navClosePopup(); return; }
   if (!_prefs || s_row < 0) return;
   botcfg::Kind k = botcfg::row(s_tab, s_row).kind;
   if (k == botcfg::CHANNEL) *_prefs->botCh(botcfg::s_ch_slot).idx = (uint8_t)idx;
@@ -347,6 +405,7 @@ void UITask::botPick(int idx) {
 
 void UITask::botHour(uint8_t act) {
   using namespace botview;
+  if (kidBlock()) { navClosePopup(); return; }
   if (!_prefs || s_row < 0) return;
   botcfg::Kind k = botcfg::row(s_tab, s_row).kind;
   uint8_t& h = botcfg::hour(_prefs, k);

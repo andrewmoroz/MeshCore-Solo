@@ -76,6 +76,7 @@ void UITask::presetMenu(int slot) {
 
 void UITask::presetAction(uint8_t act) {
   using namespace radiox;
+  if (kidBlock()) return;
   NodePrefs* p = _prefs;
   if (!p || s_slot < 0 || !p->user_radio_presets[s_slot].name[0]) { navClosePopup(); return; }
   NodePrefs::UserRadioPreset& u = p->user_radio_presets[s_slot];
@@ -108,6 +109,7 @@ void UITask::presetAction(uint8_t act) {
 
 void UITask::radioNamePopup(uint8_t what) {
   using namespace radiox;
+  if (kidBlock()) return;
   if (!_prefs) return;
   s_naming = what;
   const char* title = what == N_PRESET ? TR("Preset name") : what == N_SCOPE_ADD ? TR("New scope") : TR("Scope name");
@@ -122,6 +124,7 @@ void UITask::radioNamePopup(uint8_t what) {
 
 void UITask::radioNameDone(bool ok) {
   using namespace radiox;
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (!ok || !_nav_ta || !_prefs) { navClosePopup(); return; }
   char name[32];
   textfit::copy(name, sizeof(name), lv_textarea_get_text(_nav_ta));
@@ -183,6 +186,7 @@ void UITask::scopeMenu(int idx) {
 
 void UITask::scopeAction(uint8_t act) {
   using namespace radiox;
+  if (kidBlock()) return;
   const ScopeList& sl = the_mesh.scopeList();
   if (s_scope < 0 || s_scope > sl.count) { navClosePopup(); return; }
   switch (act) {

@@ -35,6 +35,10 @@ public:
   void ended(const char* name) {
     for (Entry& e : _e) if (!strcmp(e.name, cut(name).s)) e.name[0] = '\0';
   }
+  void clear() {
+    memset(_e, 0, sizeof(_e));
+    _ringing[0] = '\0';
+  }
 
 private:
   struct Name { char s[32]; };

@@ -75,7 +75,7 @@ class LocatorScreen : public UIScreen {
   // outside, slows as you near the exit), so its row is hidden; the beeper
   // engine (UITask::locatorProximityBeeper) is gated on the mode too.
   bool shown(Kind k) const {
-    if (k == K_NAV)    return _prefs && _prefs->locator_has_target;
+    if (k == K_NAV)    return _task->core().locator.hasVisibleTarget();
     if (k == K_BEEPER) return !(_prefs && _prefs->locator_mode == 1);
     return true;
   }
@@ -92,11 +92,12 @@ class LocatorScreen : public UIScreen {
 
   void renderNav(DisplayDriver& display) {
     int32_t tlat, tlon, mylat, mylon;
-    const char* nm = _prefs->locator_label[0] ? _prefs->locator_label : TR("Target");
-    if (!_prefs->locator_has_target || !_task->activeTargetPos(tlat, tlon)) {
+    const bool vis = _task->core().locator.hasVisibleTarget();
+    const char* nm = (vis && _prefs->locator_label[0]) ? _prefs->locator_label : TR("Target");
+    if (!vis || !_task->activeTargetPos(tlat, tlon)) {
       drawScreenHeader(display, nm);
       display.drawTextCentered(display.width() / 2, display.listStart() + display.lineStep(),
-                               _prefs->locator_has_target ? TR("Position unknown") : TR("No target"));
+                               vis ? TR("Position unknown") : TR("No target"));
       return;
     }
     const bool have = _task->currentLocation(mylat, mylon);
@@ -115,14 +116,18 @@ public:
   void valueLabel(Kind k, char* buf, int n) {
     switch (k) {
       case K_ENABLE:
-        snprintf(buf, n, "%s", (_prefs && _prefs->locator_enabled) ? "ON" : "OFF");
+        snprintf(buf, n, "%s", (_prefs && _prefs->locator_enabled && _task->core().locator.kidTargetAllowed()) ? "ON" : "OFF");
         break;
       case K_TARGET:
         if (_prefs && _prefs->locator_has_target) {
-          const char* nm = _prefs->locator_label[0] ? _prefs->locator_label : TR("(unnamed)");
-          // '@' prefix marks a live contact target (a moving person) vs a waypoint.
-          if (_prefs->locator_target_kind != 0) textfit::fmt(buf, n, "@%s", nm);
-          else                                    textfit::copy(buf, n, nm);
+          if (!_task->core().locator.kidTargetAllowed()) {
+            textfit::copy(buf, n, TR("Disabled"));
+          } else {
+            const char* nm = _prefs->locator_label[0] ? _prefs->locator_label : TR("(unnamed)");
+            // '@' prefix marks a live contact target (a moving person) vs a waypoint.
+            if (_prefs->locator_target_kind != 0) textfit::fmt(buf, n, "@%s", nm);
+            else                                    textfit::copy(buf, n, nm);
+          }
         } else {
           textfit::copy(buf, n, TR("none"));
         }
@@ -356,6 +361,14 @@ public:
     }
     if (c == KEY_UP)   { moveSel(-1); return true; }
     if (c == KEY_DOWN) { moveSel(+1); return true; }
+    if (_task->kidModeActive()) {
+      if (rows(_sel).kind == K_NAV && _task->core().locator.hasVisibleTarget()) {
+        if (c == KEY_ENTER) { _nav = true; _eta.reset(); return true; }
+        if (keyIsPrev(c) || keyIsNext(c)) return false;
+      }
+      if (keyIsPrev(c) || keyIsNext(c) || c == KEY_ENTER) { _task->showKidLocked(); return true; }
+      return false;
+    }
     if (keyIsPrev(c))  { activate(-1); return true; }
     if (keyIsNext(c))  { activate(+1); return true; }
     if (c == KEY_ENTER) {

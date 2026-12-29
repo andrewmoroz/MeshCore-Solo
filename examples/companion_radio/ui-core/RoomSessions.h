@@ -1,4 +1,5 @@
 #pragma once
+#include "KidMode.h"
 // Room server sessions for the on-device messages screens (ui-new's
 // Messages > Room Servers, ui-lvgl's Messages > Rooms). Posting to a room needs
 // a login handshake first, even with a blank password; this keeps which rooms
@@ -24,17 +25,22 @@ public:
   // Opening a room: straight in when logged in this session, a background
   // login with the saved password, else the frontend asks for one.
   Open open(const ContactInfo& ci) {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return SEND_FAILED;
     if (isLoggedIn(ci.id.pub_key)) return OPEN_NOW;
     char saved[sizeof(_pw)];
-    if (the_mesh.getRoomPassword(ci.id.pub_key, saved, sizeof(saved)))
-      return login(ci, saved) ? LOGGING_IN : SEND_FAILED;
+    if (the_mesh.getRoomPassword(ci.id.pub_key, saved, sizeof(saved))) {
+      const bool ok = login(ci, saved);
+      memset(saved, 0, sizeof(saved));
+      return ok ? LOGGING_IN : SEND_FAILED;
+    }
     return NEED_PASSWORD;
   }
 
   bool login(const ContactInfo& ci, const char* password) {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) { memset(_pw, 0, sizeof(_pw)); _pending = false; return false; }
     snprintf(_pw, sizeof(_pw), "%s", password);
     uint32_t est = 0;
-    if (!the_mesh.sendRoomLogin(ci, password, est)) { _pending = false; return false; }
+    if (!the_mesh.sendRoomLogin(ci, password, est)) { memset(_pw, 0, sizeof(_pw)); _pending = false; return false; }
     memcpy(_pending_key, ci.id.pub_key, 4);
     _pending = true;
     _deadline = millis() + est + 4000;   // same margin as a DM's ACK wait
@@ -53,7 +59,20 @@ public:
 
   void cancel() {
     if (_pending) the_mesh.cancelUiPendingLogin(_pending_key);
+    memset(_pw, 0, sizeof(_pw));
     _pending = false;
+  }
+
+  // Drop active on-device room keep-alive connections and pending login on Kid
+  // mode activation without erasing persisted room passwords.
+  void closeAll() {
+    cancel();
+    for (int i = 0; i < _count; i++) {
+      ContactInfo* c = the_mesh.lookupContactByPubKey(_prefix[(_head + i) % TABLE_SIZE], 4);
+      if (c) the_mesh.stopUiConnection(c->id.pub_key);
+    }
+    _count = 0;
+    _outcome = NONE;
   }
 
   // From UiCore::onRoomLoginResult (after the admin session passed on it).
@@ -71,6 +90,7 @@ public:
       the_mesh.forgetRoomPassword(pub_key);
       _outcome = LOGIN_FAILED;
     }
+    memset(_pw, 0, sizeof(_pw));
     memcpy(_outcome_key, pub_key, 4);
     return true;
   }
@@ -84,6 +104,12 @@ public:
   }
 
   // The last login's outcome, once (NONE when nothing new); key = its room.
+#ifdef SIM_PLATFORM
+  bool simPwZero() const {
+    for (char c : _pw) if (c) return false;
+    return true;
+  }
+#endif
   Outcome take(uint8_t* key_out = nullptr) {
     Outcome o = _outcome;
     _outcome = NONE;
@@ -98,7 +124,13 @@ private:
     if (isLoggedIn(pub_key)) return;
     int pos;
     if (_count < TABLE_SIZE) pos = (_head + _count++) % TABLE_SIZE;
-    else { pos = _head; _head = (_head + 1) % TABLE_SIZE; }
+    else {
+      pos = _head;
+      if (const ContactInfo* evicted = the_mesh.lookupContactByPubKey(_prefix[pos], 4)) {
+        the_mesh.stopUiConnection(evicted->id.pub_key);
+      }
+      _head = (_head + 1) % TABLE_SIZE;
+    }
     memcpy(_prefix[pos], pub_key, 4);
   }
 

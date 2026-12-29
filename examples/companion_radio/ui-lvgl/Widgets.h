@@ -286,6 +286,7 @@ namespace freeze {
     bool top = scr == lv_layer_top();
     if (top) scr = lv_screen_active();
     if (moving(scr)) {
+      if (s_retry) { lv_timer_delete(s_retry); s_retry = nullptr; }
       s_retry = lv_timer_create(retry, 60, overlay);
       lv_timer_set_repeat_count(s_retry, 1);
       return;
@@ -1430,8 +1431,14 @@ static lv_obj_t* switchCreate(lv_obj_t* parent, bool on, lv_event_cb_t cb, void*
 
 // A preference toggle (0/1 byte in NodePrefs), saved on change.
 static void onPrefSwitch(lv_event_t* e) {
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
   uint8_t* pref = (uint8_t*)lv_event_get_user_data(e);
-  *pref = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED) ? 1 : 0;
+  if (s_ui && s_ui->kidBlock()) {
+    if (*pref) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  *pref = lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0;
   prefsSave();
 }
 

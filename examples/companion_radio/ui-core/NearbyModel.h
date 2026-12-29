@@ -14,6 +14,7 @@
 
 #include "../TextFit.h"
 #include "../GeoUtils.h"
+#include "KidMode.h"
 #include "NameSearch.h"
 
 class NearbyModel {
@@ -97,7 +98,7 @@ public:
 
   bool typeMatchesFilter(uint8_t type, uint8_t flags, bool have_flags) const {
     switch (_filter) {
-      case F_FAV:  return have_flags && (flags & 0x01);
+      case F_FAV:  return !kidmode::active(_prefs) && have_flags && (flags & 0x01);
       case F_COMP: return type == ADV_TYPE_CHAT;
       case F_RPT:  return type == ADV_TYPE_REPEATER;
       case F_ROOM: return type == ADV_TYPE_ROOM;
@@ -114,6 +115,7 @@ public:
     _own_gps = _core && _core->course.currentLocation(_own_lat, _own_lon);
 
     int nc = the_mesh.getNumContacts();
+    const bool kid = kidmode::active(_prefs);
     // More contacts than rows: the rows go to the best by the list's own order
     // (favourites, then the nearest or the latest), not the first in the table.
     // Taking the first, a trip to another town showed none of its nodes: the
@@ -131,8 +133,8 @@ public:
       if (!typeMatchesFilter(ci.type, ci.flags, true) || !namesearch::matches(ci.name, _search)) continue;
 
       Entry c;
-      c.fav = (ci.flags & 0x01) != 0;
-      c.lastmod = ci.lastmod;
+      c.fav = !kid && (ci.flags & 0x01) != 0;
+      c.lastmod = the_mesh.contactLastModForUi(ci);
       c.dist_km = (_own_gps && (ci.gps_lat != 0 || ci.gps_lon != 0))
                     ? geo::haversineKm(_own_lat, _own_lon, ci.gps_lat, ci.gps_lon) : -1.0f;
       c.rank_km = rankKm(ci.gps_lat, ci.gps_lon, c.dist_km);
@@ -151,9 +153,9 @@ public:
                     : -1.0f;
       e.rank_km = c.rank_km;
       e.type        = ci.type;
-      e.fav         = (ci.flags & 0x01) != 0;
+      e.fav         = c.fav;
       e.contact_idx = i + MAX_ANON_CONTACTS;   // raw index -- other lookups re-key off this directly
-      e.lastmod     = ci.lastmod;
+      e.lastmod     = c.lastmod;
       e.is_known    = true;
       e.is_live     = false;
       e.live_verified = false;
@@ -303,8 +305,9 @@ protected:
           memcpy(e.pub_key, ci.id.pub_key, PUB_KEY_SIZE);
           e.has_key     = e.has_prefix = true;
           e.type        = ci.type;
-          e.fav         = (ci.flags & 0x01) != 0;
-          if (ci.lastmod > e.lastmod) e.lastmod = ci.lastmod;
+          e.fav         = !kidmode::active(_prefs) && (ci.flags & 0x01) != 0;
+          const uint32_t mod = the_mesh.contactLastModForUi(ci);
+          if (mod > e.lastmod) e.lastmod = mod;
           e.hops        = (int8_t)the_mesh.advertHops(ci.id.pub_key);
           e.contact_idx = idx;
           e.is_known    = true;
@@ -401,7 +404,7 @@ protected:
   Entry* slotFor(const Entry& c, bool live) {
     if (_count < MAX_NEARBY) return &_entries[_count++];
     uint32_t now_ts = rtc_clock.getCurrentTime();
-    const bool fav_first = (!_prefs || _prefs->fav_sort);
+    const bool fav_first = !kidmode::active(_prefs) && (!_prefs || _prefs->fav_sort);
     int worst = -1;
     for (int j = 0; j < _count; j++) {
       if (_entries[j].is_live) continue;
@@ -414,7 +417,7 @@ protected:
 
   void sortStored() {
     uint32_t now_ts = rtc_clock.getCurrentTime();
-    const bool fav_first = (!_prefs || _prefs->fav_sort);
+    const bool fav_first = !kidmode::active(_prefs) && (!_prefs || _prefs->fav_sort);
     for (int i = 0; i < _count - 1; i++) {
       int best = i;
       for (int j = i + 1; j < _count; j++)

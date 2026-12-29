@@ -34,6 +34,7 @@ public:
   // wrong password is silence, as a repeater's.
   std::string password = "password";
   uint8_t permissions = 3;   // PERM_ACL_ADMIN
+  uint8_t keep_alive_16 = 0; // r[5]: keep-alive interval in 16 s units (0 = none)
   bool answer = true;        // false: hears, never answers
   std::map<std::string, std::string> replies;    // a command's reply; else "Unknown command"
   std::string last_tag, force_tag;   // the last command's "xx|"; one to answer with instead (a late reply)
@@ -80,12 +81,12 @@ public:
 
   // A contact (a repeater by default) added as the app adds one. Without a
   // position the frame has none, and the one from its advert stays.
-  uint8_t add(uint8_t type = ADV_REPEATER, int32_t lat = 0, int32_t lon = 0) {   // 1e-6 degrees
+  uint8_t add(uint8_t type = ADV_REPEATER, int32_t lat = 0, int32_t lon = 0, uint8_t flags = 0) {   // 1e-6 degrees
     _room = type == ADV_ROOM;
     Frame f{ CMD_ADD_UPDATE_CONTACT };
     f.insert(f.end(), _id.pub_key, _id.pub_key + PUB_KEY_SIZE);
     f.push_back(type);
-    f.push_back(0);
+    f.push_back(flags);
     f.push_back(0xFF);
     f.insert(f.end(), 64, 0);
     char nm[32] = {};
@@ -112,6 +113,17 @@ public:
     memcpy(d.data(), &ts, 4);
     d[4] = TXT_TYPE_PLAIN << 2;
     d.insert(d.end(), text.begin(), text.end());
+    send(PAYLOAD_TYPE_TXT_MSG, d.data(), d.size());
+  }
+
+  // A remote CLI command sent over LoRa (TXT_TYPE_CLI_COMMAND).
+  void cliCmd(const std::string& cmd, uint32_t ts = 0) {
+    knowDevice();
+    std::vector<uint8_t> d(5);
+    if (!ts) ts = deviceTime();
+    memcpy(d.data(), &ts, 4);
+    d[4] = TXT_TYPE_CLI_COMMAND << 2;
+    d.insert(d.end(), cmd.begin(), cmd.end());
     send(PAYLOAD_TYPE_TXT_MSG, d.data(), d.size());
   }
 
@@ -208,7 +220,7 @@ public:
       const uint32_t now = (uint32_t)time(nullptr);
       memcpy(r, &now, 4);
       r[4] = 0;   // RESP_SERVER_LOGIN_OK
-      r[5] = 0;
+      r[5] = keep_alive_16;
       r[6] = (permissions & 3) == 3;
       r[7] = permissions;
       const uint32_t blob = ++_sent;   // as a repeater's random blob: no two answers alike

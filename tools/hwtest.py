@@ -67,7 +67,7 @@ HEAP_MIN = 8192
 
 # Settings a test doesn't flip even for a moment: they delete messages or
 # contacts, can power the device off, or send an advert.
-SETTINGS_SKIP = {"messages.keep", "messages.expire", "contacts.expiry", "batt.shutdown", "advert.interval"}
+SETTINGS_SKIP = {"messages.keep", "messages.expire", "contacts.expiry", "batt.shutdown", "advert.interval", "lock.kid"}
 
 
 class Fail(Exception):
@@ -2551,6 +2551,8 @@ def t_history_scroll(d, out):
     to the newest past the oldest, and down again. In a test channel (a free slot, put back after,
     its messages deleted). Keep messages off: on for the test, then off."""
     need_hooks(d)
+    if d.cli.run("get lock.kid") == "> on":
+        raise Skip("kid mode is on")
     if not d.knows("histview") or not has_keys(d) or not d.cli.run("get messages.keep").startswith("> "):
         raise Skip("no histview / keys (a board without the flash log)")
     keep = d.cli.get("get messages.keep")
@@ -2649,6 +2651,8 @@ def t_thread_scroll(d, out):
     view. In a test channel (a free slot with a fresh secret, so the card's copy starts empty; put back
     after)."""
     need_hooks(d)
+    if d.cli.run("get lock.kid") == "> on":
+        raise Skip("kid mode is on")
     if not d.knows("thread") or not d.knows("chat 0"):
         raise Skip("no thread / chat hooks (not the L2)")
     slot, was = free_channel(d)
@@ -2714,6 +2718,8 @@ def t_message_popup(d, out):
     """The L2's message popup with something already typed: Reply puts the name before it (once), Edit
     takes its place only on a second tap. In a test channel, put back after."""
     need_hooks(d)
+    if d.cli.run("get lock.kid") == "> on":
+        raise Skip("kid mode is on")
     if not d.knows("compose") or not d.knows("chat 0"):
         raise Skip("no compose / chat hooks (not the L2)")
     slot, was = free_channel(d)

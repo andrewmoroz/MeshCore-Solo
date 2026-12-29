@@ -27,6 +27,7 @@
 #include "../Waypoint.h"
 #include "../ui-core/UiCoreHost.h"
 #include "../ui-core/ScreenLock.h"
+#include "../ui-core/KidMode.h"
 
 // loop() waits on its own until something is due (lvport::idle, woken by a
 // frame from the app): main.cpp adds no wait of its own.
@@ -87,6 +88,8 @@ public:
   void botBuzz(int seconds) override;
   void applySoundPrefs() override;
   void onSosRunning(bool running) override;
+  void onKidModeActivated() override;
+  bool coverageWorkerBusy() const override;
   int battPercent() override;
   bool cliCommand(const char* command, char* reply, int n) override;
 #ifdef SOLO_TEST_HOOKS
@@ -161,11 +164,18 @@ public:
   void applyDisplayPrefs() override;
   void applyLanguage() override;
   void languagePackChanged() override;
+  void onChannelRemoved(uint8_t channel_idx) override;
+  void kidEvict(bool keep_settings);
+  void rebuildLockOverlay();
+  void usbDismissPrompt();
+  void sosCloseIfIdle();
+  void sosRaiseOverlay();
+  void cancelRebuildSoon();
   void setSchemaValue(int idx, int v);
   void setMsgBanner(bool on);   // Settings > Display > Message banner
   void showNearby();
   void showMap(bool frame = true);   // in its current mode; frame: on the target, if there is one
-  void openMap(bool nav);          // the one map; false: from Nodes, with the nodes on it and Back to Nodes
+  void openMap(bool nav, bool route_pick = false);   // the one map; false: from Nodes, with the nodes on it and Back to Nodes
   void mapLongPress(int x, int y);
   void mapZoom(int delta);
   void mapCenterOnMe();
@@ -225,7 +235,7 @@ public:
   void mapPreviewShow(lv_obj_t* panel);   // a trail's / route's points (navmap::pv) framed above its card
   void mapPreviewEnd();                   // ... gone, the view back
   int  mapZoomLevel() const;
-  void setTapWake(bool on);
+  void setTapWake(bool on, bool from_ui = true);
   void mapDownloadClose();
   void mapDownloadStart();
   void mapDownloadStop();
@@ -246,6 +256,23 @@ public:
   void simSleep(bool on) { if (on) sleep(); else wake(); }
   void simLock(bool on) { if (on) lockScreen(); else unlockScreen(); }
   void simSend() { sendFromCompose(); } // the field, sent
+#if defined(SIM_PLATFORM)
+  bool simWifiScanning() const { return _wifi_scanning; }
+  bool simWifiInUse() const { return wifiInUse(); }
+  bool simDozeOk() { return dozeOk(); }
+  void simWifiSetFields(const char* ssid, const char* pass) {
+    if (_wifi_ssid) lv_textarea_set_text(_wifi_ssid, ssid ? ssid : "");
+    if (_wifi_pass) lv_textarea_set_text(_wifi_pass, pass ? pass : "");
+  }
+  const char* simWifiPassText() const { return _wifi_pass ? lv_textarea_get_text(_wifi_pass) : ""; }
+  bool simNavTaSeed(const char* pw) {
+    if (!_nav_ta) return false;
+    lv_textarea_set_text(_nav_ta, pw ? pw : "");
+    return strcmp(lv_textarea_get_text(_nav_ta), pw ? pw : "") == 0;
+  }
+  bool simNavOverlayOpen() const { return _nav_overlay != nullptr; }
+  bool simOpenAdminPwPopup();
+#endif
   // Navigation map (NavMap.h)
   void navTargetsPopup();
   void navClosePopup();
@@ -266,12 +293,18 @@ public:
   void shareToMessage(const char* text);
   void messageLocationAction(int idx, bool save);
   void showWifi();
-  void wifiSetAllowed(bool on);
+  void wifiSetAllowed(bool on, bool from_ui = true);
   void wifiScan();
   void wifiPick(int idx);
   void wifiOpenSaved(int idx);   // a saved network into the fields, to change its password
   void wifiTestShow(const char* msg, const char* ssid, const char* pass);   // a password check's outcome
   void wifiClockHold();   // keep a just-joined WiFi on until the clock hears from the network
+  bool wifiClockJoining() const;   // boot SNTP join currently scanning/connecting
+  void wifiClockCancelPending();
+  void coverageCancelPending();
+  void wifiReleaseIfIdle();     // turn off WiFi STA once no holder remains
+  void cancelWifiScanAndTest(); // abort active WiFi scan or password test and zero test pass
+  void stopAllWifiUsers();      // cancel map downloads/live tiles, OTA, coverage, SNTP, scan, test
   void wifiForget(int idx);      // (its button asks first: WifiScreen.h)
   void wifiSave();
   void wifiEdit(lv_obj_t* ta);
@@ -302,9 +335,11 @@ public:
   void sunStep(int dir);  // a day on or back; 0: today
   void clockAction(uint8_t act);
   void setAlarm(int which, int v);
+  void setTimerWheel(int which, int v);
   void dismissRing();
   void snoozeRing();
   void ringKey();
+  bool ringOpen() const;
   void pickAlarm(int i);
   void stopSnooze();
   // Sound (SoundScreen.h): the speaker, Settings > Sound, the melody editor
@@ -312,7 +347,7 @@ public:
   void stopMelody();
   bool melodyPlaying();
   int melodyNote();                      // the note sounding now, -1 silent
-  void setSoundMode(int mode);
+  void setSoundMode(int mode, bool from_ui = true);
   void setSoundVolume(int level);
   void showMelodies(int slot);
   void melodySlot(int slot);
@@ -450,6 +485,8 @@ public:
   void backupPasswordDone(bool ok);
   void backupTap(int act);     // the popups' buttons
   void backupBack();           // Back: the popup, then the keyboard, then the screen
+  void backupDetach();         // drop decrypted backup plaintext & reset stale popup pointers on screen leave
+  void backupClearSecrets();   // clear backup password fields, close popup, and zero decrypted plaintext
 #ifdef SOLO_TEST_HOOKS
   bool backupTestCommand(const char* cmd, char* reply, int n);   // bksave, bkload, bkls
 #endif
@@ -472,12 +509,23 @@ public:
   void usbTap(bool drive);     // that popup's buttons
   bool locked() const;
   void pinKey(const char* key);        // the lock screen's keypad
-  void pinSetupPopup();                // Settings > Display > Screen PIN
+  void pinSetupPopup(bool enable_kid = false);  // Settings > Display > Screen PIN (or Kid mode first-time PIN)
   void pinSetupKey(const char* key);
   void pinRemove();
   void pinRowRefresh();
+  void clearPinBuffers();
+  void clearSessionSecrets();
+  screenlock::Attempts& pinTries() { return _pin_tries; }
+  bool kidModeActive() const;
+  bool screenUnlockNeedsPin() const { return kidmode::screenUnlockNeedsPin(_prefs); }
+  bool kidBlock();
+  void kidModeSwitch(lv_obj_t* sw, bool on);
+  void kidChannelPopup();
+  void kidChannelPick(int slot);
+  void kidPinPopup();
+  void kidPinKey(const char* key);
   void accentRow(lv_obj_t* body);   // Settings > Display > Accent colour
-  void setAccent(int idx);
+  void setAccent(int idx, bool from_ui = true);
   void showDiag();
   void showDiagTab(int tab);   // diagview TAB_*
   void diagTab(int tab);
@@ -585,8 +633,12 @@ private:
   void buildCoveragePage(lv_obj_t* body);
   bool coverageBusy() const;
   void otaLeave();
+  void otaCancelPending();
   bool otaBusy() const;
-  bool wifiInUse() const;   // a map download or an update holds the WiFi
+  bool wifiInUse() const;       // any Tier-1 exclusive WiFi user (download, OTA, coverage, scan, test)
+  bool wifiAnyUser() const;     // any WiFi holder (Tier-1, claiming handoff, live tiles, OTA CHECKED, or clock hold)
+  void wifiPreemptPassive();    // stop opportunistic live tiles & SNTP hold before starting a Tier-1 user
+  bool _wifi_claiming = false;  // RAII handoff guard preventing wifiPreemptPassive() from dropping an up link
   void buildNearby();
   void refreshNearbyList();
   uint32_t nearbySignature() const;
@@ -632,7 +684,9 @@ private:
   void wifiClockTick();             // the clock from NTP while WiFi is up (LvglPort.h ntpStart())
   bool _ntp_on = false;
   uint32_t _ntp_hold_ms = 0;        // a password check's connection kept for the clock (wifiClockHold)
+  void mapInitNetRelease();
   void mapLiveBegin();
+  void syncLiveWifi();
   void refreshDownloadPopup();
   void buildWifi();
   void pollWifiScan();
@@ -670,6 +724,9 @@ private:
   void refreshMelody();
   void melodySave();
   void radioCloseFreq();
+  void radioDetach();
+  void adminDetach();
+  void chanDetach();
   void buildChannelEdit();
   void buildAdmin();
   void buildBot();
@@ -699,6 +756,8 @@ private:
   void buildCompass();
   void buildGallery();
   void galleryTick();
+  void galleryClearCache();
+  void galleryDetachView();
   void galleryCloseView();
   void galleryBack();                // the full view closes, else Home
   void refreshCompass();
@@ -756,6 +815,8 @@ private:
   lv_obj_t* _scr = nullptr;          // the screen newScreen() built (active once its slide starts)
   static int screenDepth(Screen s);
   bool     _asleep = false;
+  bool     _locked_by_sleep = false;
+  bool     _map_live_paused = false;
   Every _next_status;
   Every _next_thread_check;
   Every _next_thread_ages;
@@ -780,6 +841,9 @@ private:
   bool      _tap_wake = true;      // a touch wakes the dark screen (NVS)
   char      _pin_entry[9] = "";    // digits typed so far
   char      _pin_new[9] = "";      // setup: the first entry, waiting for its confirmation
+  bool      _kid_enable_after_pin = false;
+  bool      _kid_pin_open = false;
+  bool      _pin_setup_open = false;
   screenlock::Attempts _pin_tries;
 
   // Open conversation (SCR_THREAD)

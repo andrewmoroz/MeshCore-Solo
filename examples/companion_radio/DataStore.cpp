@@ -7,6 +7,7 @@
 #include <helpers/SafeFile.h>
 #include "Features.h"   // FEAT_JOYSTICK_ROTATION_SETTING (else `#if !FEAT_…` is always true)
 #include "ui-core/Battery.h"   // validCurve() for the saved battery curve
+#include "ui-core/KidMode.h"
 #include "ui-core/KeyLayouts.h"     // kbd::CYR_LAYOUT_COUNT
 #include "ui-core/KeyboardData.h"   // kbd::ALT_SETTING_COUNT for the saved Alt letters
 #include "RecordFiles.h"
@@ -498,6 +499,12 @@ static void sanitize(NodePrefs& p) {
   if (p.quiet_to > 23) p.quiet_to = 7;
   if (!battery::validCurve(p.batt_curve_mv)) memset(p.batt_curve_mv, 0, sizeof(p.batt_curve_mv));
   flag(p.lock_compact, 0);
+  flag(p.kid_mode, 0);
+  if (p.kid_channel_idx >= MAX_GROUP_CHANNELS) {
+    p.kid_channel_idx = NodePrefs::NO_CHANNEL;
+    p.kid_channel_hash = 0;
+  }
+  if (p.kid_mode && !kidmode::hasPin(&p)) p.kid_mode = 0;
   flag(p.ble_off, 0);
   if (p.msg_alert > NodePrefs::MSG_ALERT_OFF) p.msg_alert = NodePrefs::MSG_ALERT_NORMAL;
   if (p.advert_loc_prec >= NodePrefs::ADV_LOC_PREC_COUNT) p.advert_loc_prec = 0;

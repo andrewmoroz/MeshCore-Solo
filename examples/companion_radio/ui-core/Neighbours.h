@@ -13,6 +13,7 @@
 #include "../GeoUtils.h"
 #include "../TextFit.h"
 #include "ContactControl.h"
+#include "KidMode.h"
 
 class Neighbours {
 public:
@@ -35,6 +36,7 @@ public:
   Neighbours() { instance() = this; }
 
   void ask(const uint8_t* pub_key) {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return;
     if (_state == WAITING && about(pub_key)) return;   // once is enough
     memcpy(_key, pub_key, sizeof(_key));
     _count = _fetched = _total = 0;
@@ -50,6 +52,13 @@ public:
     if (_state == DONE && !hasMore()) { sort(); _seq++; return; }
     _count = _fetched = _total = 0;
     send();
+  }
+
+  void cancel() {
+    if (_state != IDLE) the_mesh.cancelUiRequest();
+    _count = _fetched = _total = 0;
+    memset(_key, 0, sizeof(_key));
+    if (_state != IDLE) set(IDLE);
   }
 
   void loop() { if (_state == WAITING && millis() - _sent_ms > _timeout_ms) set(NO_REPLY); }
@@ -98,6 +107,7 @@ private:
   void set(State s) { _state = s; _seq++; }
 
   void send() {
+    if (!kidmode::dmAllowed(the_mesh.getNodePrefs())) return;
     uint8_t d[11] = { REQ_TYPE_GET_NEIGHBOURS, 0 /* version */, (uint8_t)(MAX - _count) };
     memcpy(&d[3], &_fetched, 2);
     d[5] = _order == STRONGEST ? 2 : 0;
@@ -112,6 +122,7 @@ private:
 
   // An answer after the time was up counts as well.
   void take(const uint8_t* d, uint8_t len) {
+    if (_state == IDLE || !kidmode::dmAllowed(the_mesh.getNodePrefs())) return;
     if (len < 4) { set(NO_REPLY); return; }
     uint16_t total, n;
     memcpy(&total, d, 2);

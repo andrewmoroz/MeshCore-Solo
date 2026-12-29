@@ -380,6 +380,7 @@ void UITask::routeDiscRebuild() {
 }
 
 void UITask::routeDiscover() {
+  if (kidBlock()) return;
   PathEditor& R = _core->route;
   if (R.discovering()) R.stopDiscover();
   else R.discover(routeview::TRIES[routeview::s_tries]);
@@ -391,6 +392,7 @@ void UITask::routeDiscTries(int sel) {
 }
 
 void UITask::routeUseFound(int code) {
+  if (kidBlock()) return;
   PathEditor& R = _core->route;
   const int i = code >> 1;
   const bool back = code & 1;
@@ -402,6 +404,7 @@ void UITask::routeUseFound(int code) {
 }
 
 void UITask::routeAct(uint8_t act) {
+  if (kidBlock()) return;
   PathEditor& R = _core->route;
   switch (act) {
     case routeview::RT_ADD:
@@ -411,8 +414,7 @@ void UITask::routeAct(uint8_t act) {
       break;
     case routeview::RT_MAP:
       R.cancelTrace();
-      _route_pick = true;
-      openMap(false);   // the nodes map: repeaters are tapped into the route
+      openMap(false, true);   // the nodes map: repeaters are tapped into the route
       routeMapFrame();
       break;
     case routeview::RT_TRACE:
@@ -436,6 +438,7 @@ void UITask::routeAct(uint8_t act) {
 }
 
 void UITask::routeOp(int code) {
+  if (kidBlock()) return;
   PathEditor& R = _core->route;
   int i = code & 0xFF, op = code >> 8;
   int& sel = routeview::s_sel;
@@ -500,6 +503,7 @@ void UITask::buildRoutePick() {
 }
 
 void UITask::routePick(int row) {
+  if (kidBlock()) return;
   if (row < 0 || row >= routeview::s_pick_n) return;
   ContactInfo c;
   if (!routeview::pickContact(row, c)) return;
@@ -517,6 +521,7 @@ void UITask::routePick(int row) {
 // A tap on a repeater of the nodes map while the route is picked: in, or out
 // again if it is already a hop.
 void UITask::routeMapTap(const uint8_t* pub_key, uint8_t type) {
+  if (kidBlock()) return;
   PathEditor& R = _core->route;
   if (type != ADV_TYPE_REPEATER) { showToast(TR("Pick repeaters")); return; }
   int at = R.indexOf(pub_key);

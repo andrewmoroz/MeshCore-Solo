@@ -24,12 +24,14 @@ take language packs](./hardware.md#features-only-some-boards-have).
 | `display.alert` | Message alert | `Normal`, `Compact`, `Off` |  |
 | `lock` | Lock screen | on / off |  |
 | `lock.clock` | Lock clock | `Big`, `Compact` | not the Wio Tracker L2 |
+| `lock.pin` | Screen PIN | 4 to 8 digits, empty for none; reads back empty, as only a hash of it is kept |  |
+| `lock.kid.channel` | Kid channel | a channel's name, or `none` |  |
+| `lock.kid` | Kid mode | on / off |  |
 | `display.language` | Language | `English`, or the pack's language by name or code (`pl`) | with a language pack on it |
 | `display.text.size` | Text size | `1x` to `5x` | the 4.26" e-ink L1, Heltec T1 |
 | `display.icon.size` | Icon size | `Auto`, `1x` to `8x` | the 4.26" e-ink L1 |
 | `batt.display` | Battery display | `Icon`, `Percent`, `Voltage` |  |
 | `display.signal` | Signal bars | on / off |  |
-| `lock.pin` | Screen PIN | 4 to 8 digits, empty for none; reads back empty, as only a hash of it is kept |  |
 | `batt.shutdown` | Battery shutdown | `Off`, `3.0 V`, `3.1 V`, `3.2 V`, `3.3 V`, `3.4 V`, `3.5 V` |  |
 | `batt.learn` | Learn battery | on / off | the nRF52 boards, Wio Tracker L2 |
 | `gps.interval` | GPS power saving | `Always on`, `1 min`, `5 min`, `15 min`, `30 min`, `1 h` | with a GPS |

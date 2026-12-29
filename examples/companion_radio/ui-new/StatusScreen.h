@@ -531,7 +531,10 @@ public:
   static int heardLastHour() {
     static unsigned long at = 0;
     static int n = 0;
-    if (at && millis() - at < 10000) return n;
+    static bool was_kid = false;
+    const bool kid = kidmode::active(the_mesh.getNodePrefs());
+    if (at && kid == was_kid && millis() - at < 10000) return n;
+    was_kid = kid;
     at = (millis() - 1) | 1;   // never 0, never ahead of millis()
     n = 0;
     const uint32_t now = rtc_clock.getCurrentTime();
@@ -539,9 +542,15 @@ public:
     for (int i = 0; i < nc; i++) {
       ContactInfo ci;
       if (!the_mesh.getContactByIdx(i + MAX_ANON_CONTACTS, ci)) continue;
-      if (ci.lastmod && ci.lastmod + 3600 >= now) n++;
+      const uint32_t mod = the_mesh.contactLastModForUi(ci);
+      if (mod && mod + 3600 >= now) n++;
     }
     return n;
+  }
+
+  void onShow() override {
+    _reset_menu.active = false;
+    _qr = QR_NONE;
   }
 
   int render(DisplayDriver& display) override {
@@ -588,6 +597,7 @@ public:
     if (_reset_menu.active) {
       auto res = _reset_menu.handleInput(c);
       if (res == PopupMenu::SELECTED && _reset_menu.selectedIndex() == 0) {
+        if (_task->kidBlock()) return true;
         diag::resetCounters();
         _hist.countersReset();
       }
@@ -602,7 +612,10 @@ public:
     if (c == KEY_UP)   { if (_scroll > 0) _scroll--; return true; }
     if (c == KEY_DOWN) { if (_more) _scroll++; return true; }
 #if ENV_INCLUDE_GPS == 1
-    if (c == KEY_ENTER && tab() == TAB_GPS) { _task->toggleGPS(); return true; }
+    if (c == KEY_ENTER && tab() == TAB_GPS) {
+      if (_task->kidBlock()) return true;
+      _task->toggleGPS(); return true;
+    }
 #endif
     if (c == KEY_ENTER && tab() == TAB_SKY) { _signal = !_signal; return true; }
     if (c == KEY_ENTER && tab() == TAB_SYSTEM) {
@@ -610,6 +623,7 @@ public:
       return true;
     }
     if (c == KEY_CONTEXT_MENU && tab() == TAB_MESH) {
+      if (_task->kidBlock()) return true;
       _reset_menu.beginConfirm(TR("Reset counters?"), TR("Reset"));
       return true;
     }

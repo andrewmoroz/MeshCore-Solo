@@ -575,7 +575,7 @@ void UITask::refreshNavBar() {
       o += textfit::fmt(t + o, sizeof(t) - o, "#%06lX %s# %s %s", (unsigned long)(ts.isPaused() ? theme::ACCENT : theme::FAIL),
                         ts.isPaused() ? LV_SYMBOL_PAUSE : LV_SYMBOL_STOP, ts.isPaused() ? TR("PAUSED") : TR("REC"), d);
     }
-    if (_prefs && _prefs->loc_share_enabled) {
+    if (_core->live_share.isActive()) {
       char left[12];
       navmap::fmtDuration(left, sizeof(left), _core->live_share.remainingSecs());
       o += textfit::fmt(t + o, sizeof(t) - o, "%s#%06lX " LV_SYMBOL_GPS "# %s %s", o ? "   " : "", (unsigned long)theme::ACCENT, TR("LIVE"), left);
@@ -651,7 +651,7 @@ bool UITask::navCurrentTarget(int32_t& lat, int32_t& lon, char* name, int n, boo
     snprintf(name, n, "%s", l);
     return g.target(lat, lon);
   }
-  set = _prefs && _prefs->locator_has_target;
+  set = _core->locator.hasVisibleTarget();
   if (!set) return false;
   person = _prefs->locator_target_kind != 0;
   textfit::copy(name, n, _prefs->locator_label[0] ? _prefs->locator_label : TR("Target"));
@@ -755,6 +755,7 @@ void UITask::mapPreviewEnd() {
 }
 
 void UITask::navSetTarget(uint8_t kind, const uint8_t* key, int32_t lat, int32_t lon, const char* name) {
+  if (kidBlock()) return;
   _core->guide.stop();   // a chosen target replaces following a route or the trail back
   _core->locator.setTarget(kind, key, lat, lon, name);
   prefsSave();
@@ -765,6 +766,7 @@ void UITask::navSetTarget(uint8_t kind, const uint8_t* key, int32_t lat, int32_t
 }
 
 void UITask::navPick(int code) {
+  if (kidBlock()) return;
   uint8_t type = (uint8_t)(code >> 8);
   int idx = code & 0xFF;
   switch (type) {
@@ -817,6 +819,7 @@ void UITask::navToNode(const uint8_t* key, int32_t lat, int32_t lon, const char*
 
 lv_obj_t* UITask::navPopupPanel(const char* title, bool full, bool bottom) {
   crashlog::note("pop %.16s", title ? title : "");
+  cancelRebuildSoon();
   navClosePopup();
   lv_obj_t* panel = popupOpen(screen(), bottom ? POP_BOTTOM : full ? POP_FULL : POP_FIT, _nav_overlay);
   lv_obj_set_style_pad_row(panel, 6, 0);
@@ -834,12 +837,18 @@ lv_obj_t* UITask::navPopupPanel(const char* title, bool full, bool bottom) {
 }
 
 void UITask::navClosePopup() {
+  _kid_enable_after_pin = false;
+  _kid_pin_open = false;
+  _pin_setup_open = false;
+  if (!locked()) clearPinBuffers();
   areaPreviewEnd();   // a map area's popup: the map goes back where it was
   mapPreviewEnd();    // a trail's or route's, the same
+  if (_nav_ta) lv_textarea_set_text(_nav_ta, "");
   if (_nav_overlay) lvport::deleteLater(_nav_overlay);   // may be closing from its own button
   _nav_overlay = _nav_ta = _nav_kb = _nav_del_lbl = nullptr;
   _nav_trail_lbl = _nav_trail_btn = _nav_reset_lbl = _nav_share_lbl = _nav_share_btn = _nav_tb_btn = _nav_route_lbl = nullptr;
   navmap::s_tools_list = nullptr;
+  navmap::s_targets_list = nullptr;
 }
 
 lv_obj_t* UITask::navTextEntry(const TextEntry& t) {
@@ -912,6 +921,7 @@ void UITask::navWaypointMenu(int idx) {
 }
 
 void UITask::navWaypointAction(uint8_t act) {
+  if (kidBlock()) return;
   const int i = _core->waypoints.find(_nav_wp);
   if (i < 0) { navClosePopup(); return; }
   switch (act) {
@@ -948,6 +958,7 @@ void UITask::navRenamePopup(int idx) {
 }
 
 void UITask::navRenameDone(bool ok) {
+  if (ok && kidBlock()) { navClosePopup(); return; }
   const int i = _core->waypoints.find(_nav_wp);
   if (ok && _nav_ta && i >= 0) {
     const Waypoint& w = _core->waypoints.at(i);
@@ -968,6 +979,7 @@ void UITask::navRenameDone(bool ok) {
 // ── Adding waypoints ──────────────────────────────────────────────────────────
 
 void UITask::navAddWaypoint(int32_t lat, int32_t lon) {
+  if (kidBlock()) return;
   if (_core->waypoints.full()) { showToast(waypointsFull()); return; }
   if (!_core->waypoints.add(lat, lon, rtc_clock.getCurrentTime(), "")) return;
   int i = _core->waypoints.count() - 1;
@@ -979,6 +991,7 @@ void UITask::navAddWaypoint(int32_t lat, int32_t lon) {
 }
 
 void UITask::navMarkHere() {
+  if (kidBlock()) return;
   int32_t lat, lon;
   if (!ensureGps(GA_FIX) || !_core->course.currentLocation(lat, lon)) return;
   uint16_t secs = NodePrefs::gpsAvgSecs(_prefs ? _prefs->gps_avg_idx : 0);
@@ -1032,6 +1045,7 @@ void UITask::navDropAt(int x, int y) {
 
 // Pick a conversation; the text is waiting in its compose field.
 void UITask::shareToMessage(const char* text) {
+  if (kidBlock()) return;
   textfit::copy(_share_text, sizeof(_share_text), text);
   showChats();
   showToast(TR("Pick a conversation to share it in"));
@@ -1167,24 +1181,62 @@ static void onSavedTrail(lv_event_t* e) {
 
 static void onNavTools(lv_event_t* e)       { (void)e; s_ui->navToolsPopup(); }
 static void onMapLayer(lv_event_t* e) {   // the map shows it at once: Map tools out of the way
-  int i = choiceSelected((lv_obj_t*)lv_event_get_target(e));
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) { choiceSetSelected(dd, mapview::s_layer); return; }
+  int i = choiceSelected(dd);
   s_ui->navClosePopup();
   s_ui->setMapLayer(i);
 }
 static void onTrails(lv_event_t* e) {
-  s_ui->setTrails(lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    if (lvport::trailsOn()) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->setTrails(lv_obj_has_state(sw, LV_STATE_CHECKED));
 }
 #ifdef MAP_VECTOR   // its row is only there with the vector map (navToolsPopup)
 static void onVectorMap(lv_event_t* e) {
-  s_ui->setVectorMap(lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    if (lvport::vectorOn()) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->setVectorMap(lv_obj_has_state(sw, LV_STATE_CHECKED));
 }
 #endif
 static void onLiveTiles(lv_event_t* e) {
-  s_ui->setLiveTiles(lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED));
+  lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    if (lvport::liveTiles()) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  s_ui->setLiveTiles(lv_obj_has_state(sw, LV_STATE_CHECKED));
 }
 static void onNavTool(lv_event_t* e)        { s_ui->navToolAction((uint8_t)(uintptr_t)lv_event_get_user_data(e)); }
 static void onNavShareTarget(lv_event_t* e) {
-  s_ui->navSetShareTarget(choiceSelected((lv_obj_t*)lv_event_get_target(e)));
+  lv_obj_t* c = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    NodePrefs* p = the_mesh.getNodePrefs();
+    int cur = 0;
+    if (p) {
+      for (int i = 0; i < navmap::s_share_n; i++) {
+        if (navmap::s_share_kind[i] == p->loc_share_target_type &&
+            (p->loc_share_target_type == 0
+               ? navmap::s_share_ch[i] == p->loc_share_channel_idx
+               : memcmp(navmap::s_share_key[i], p->loc_share_dm_prefix, NodePrefs::FAVOURITE_PREFIX_LEN) == 0)) {
+          cur = i;
+          break;
+        }
+      }
+    }
+    choiceSetSelected(c, cur);
+    return;
+  }
+  s_ui->navSetShareTarget(choiceSelected(c));
 }
 
 // A map tool's button (UITask.cpp's barButton); returns its label.
@@ -1256,27 +1308,40 @@ void UITask::navToolsPopup(bool back) {
   static PSRAM_BSS char opts[MAX_GROUP_CHANNELS * 32 + 16 * 36 + 1];
   int o = 0, sel = 0;
   navmap::s_share_n = 0;
-  for (int i = 0; i < MAX_GROUP_CHANNELS && navmap::s_share_n < navmap::SHARE_TARGETS; i++) {
-    ChannelDetails ch;
-    if (!the_mesh.getChannel(i, ch) || !ch.name[0]) continue;
-    if (_prefs->loc_share_target_type == 0 && _prefs->loc_share_channel_idx == i) sel = navmap::s_share_n;
-    navmap::s_share_kind[navmap::s_share_n] = 0;
-    navmap::s_share_ch[navmap::s_share_n++] = (uint8_t)i;
-    o += textfit::fmt(opts + o, sizeof(opts) - o, "%s%s", o ? "\n" : "", ch.name);
+  const bool kid = kidModeActive();
+  if (kid) {
+    if (_core->live_share.kidTargetAllowed() && _prefs->loc_share_target_type == 0) {
+      ChannelDetails ch;
+      if (the_mesh.getChannel(_prefs->loc_share_channel_idx, ch) && ch.name[0]) {
+        navmap::s_share_kind[0] = 0;
+        navmap::s_share_ch[0] = _prefs->loc_share_channel_idx;
+        navmap::s_share_n = 1;
+        o = textfit::copy(opts, sizeof(opts), ch.name);
+      }
+    }
+  } else {
+    for (int i = 0; i < MAX_GROUP_CHANNELS && navmap::s_share_n < navmap::SHARE_TARGETS; i++) {
+      ChannelDetails ch;
+      if (!the_mesh.getChannel(i, ch) || !ch.name[0]) continue;
+      if (_prefs->loc_share_target_type == 0 && _prefs->loc_share_channel_idx == i) sel = navmap::s_share_n;
+      navmap::s_share_kind[navmap::s_share_n] = 0;
+      navmap::s_share_ch[navmap::s_share_n++] = (uint8_t)i;
+      o += textfit::fmt(opts + o, sizeof(opts) - o, "%s%s", o ? "\n" : "", ch.name);
+    }
+    int favs = 0;
+    for (int i = 0; i < the_mesh.getNumContacts() && favs < 16 && navmap::s_share_n < navmap::SHARE_TARGETS; i++) {
+      ContactInfo c;
+      if (!the_mesh.getContactByIdx(MAX_ANON_CONTACTS + i, c)) continue;
+      if (c.type != ADV_TYPE_CHAT || !contactctl::favourite(c)) continue;
+      if (_prefs->loc_share_target_type == 1 &&
+          memcmp(_prefs->loc_share_dm_prefix, c.id.pub_key, NodePrefs::FAVOURITE_PREFIX_LEN) == 0) sel = navmap::s_share_n;
+      navmap::s_share_kind[navmap::s_share_n] = 1;
+      memcpy(navmap::s_share_key[navmap::s_share_n++], c.id.pub_key, NodePrefs::FAVOURITE_PREFIX_LEN);
+      o += textfit::fmt(opts + o, sizeof(opts) - o, "%s" UI_SYMBOL_STAR " %s", o ? "\n" : "", c.name);
+      favs++;
+    }
   }
-  int favs = 0;
-  for (int i = 0; i < the_mesh.getNumContacts() && favs < 16 && navmap::s_share_n < navmap::SHARE_TARGETS; i++) {
-    ContactInfo c;
-    if (!the_mesh.getContactByIdx(MAX_ANON_CONTACTS + i, c)) continue;
-    if (c.type != ADV_TYPE_CHAT || !contactctl::favourite(c)) continue;
-    if (_prefs->loc_share_target_type == 1 &&
-        memcmp(_prefs->loc_share_dm_prefix, c.id.pub_key, NodePrefs::FAVOURITE_PREFIX_LEN) == 0) sel = navmap::s_share_n;
-    navmap::s_share_kind[navmap::s_share_n] = 1;
-    memcpy(navmap::s_share_key[navmap::s_share_n++], c.id.pub_key, NodePrefs::FAVOURITE_PREFIX_LEN);
-    o += textfit::fmt(opts + o, sizeof(opts) - o, "%s" UI_SYMBOL_STAR " %s", o ? "\n" : "", c.name);
-    favs++;
-  }
-  choiceRow(group(list, nullptr), TR("Send to"), nullptr, o ? opts : TR("(no channels)"), sel, onNavShareTarget);
+  choiceRow(group(list, nullptr), TR("Send to"), nullptr, o ? opts : (kid ? TR("Disabled") : TR("(no channels)")), sel, onNavShareTarget);
   r = buttonBar(list);
   _nav_share_btn = toolButton(r, "", navmap::TL_SHARE_TOGGLE, true);
   toolButton(r, i18n::Join(LV_SYMBOL_UPLOAD " ", TR("Send once")), navmap::TL_SHARE_ONCE, false);
@@ -1325,17 +1390,18 @@ void UITask::refreshNavTools() {
   setText(_nav_tb_btn, _core->guide.trackBack() ? i18n::Join(LV_SYMBOL_STOP " ", TR("Stop back")) : i18n::Join(LV_SYMBOL_LOOP " ", TR("Track back")));
   refreshRouteTools();
 
-  if (_prefs->loc_share_enabled) {
+  if (_core->live_share.isActive()) {
     char left[12];
     navmap::fmtDuration(left, sizeof(left), _core->live_share.remainingSecs());
     setTextFmt(_nav_share_lbl, TR("Sharing your position  -  %s left"), left);
   } else {
     setText(_nav_share_lbl, TR("Off. Sends your position while you move, then stops by itself."));
   }
-  setText(_nav_share_btn, _prefs->loc_share_enabled ? i18n::Join(LV_SYMBOL_STOP " ", TR("Stop sharing")) : i18n::Join(LV_SYMBOL_PLAY " ", TR("Share live")));
+  setText(_nav_share_btn, _core->live_share.isActive() ? i18n::Join(LV_SYMBOL_STOP " ", TR("Stop sharing")) : i18n::Join(LV_SYMBOL_PLAY " ", TR("Share live")));
 }
 
 void UITask::navSetShareTarget(int sel) {
+  if (kidBlock()) return;
   if (sel < 0 || sel >= navmap::s_share_n) return;
   _prefs->loc_share_target_type = navmap::s_share_kind[sel];
   if (navmap::s_share_kind[sel] == 0) _prefs->loc_share_channel_idx = navmap::s_share_ch[sel];
@@ -1561,6 +1627,7 @@ void UITask::savedTrailPopup(int idx) {
 }
 
 void UITask::savedTrailAction(uint8_t act) {
+  if (kidBlock()) return;
   int idx = navmap::s_st_sel;
   if (idx >= navmap::s_st_n || idx < -SavedTrails::SLOTS) return;
   char path[64] = "";
@@ -1608,6 +1675,12 @@ void UITask::savedTrailAction(uint8_t act) {
 void UITask::navToolAction(uint8_t act) {
   crashlog::note("tool %u", (unsigned)act);
   if (act >= navmap::TL_ROUTE_BASE) { routeAction(act); return; }
+  if (kidModeActive() && act != navmap::TL_AREAS && act != navmap::TL_REGIONS &&
+      act != navmap::TL_OPT_TRAIL && act != navmap::TL_OPT_SHARE && act != navmap::TL_OPT_ALERT &&
+      act != navmap::TL_ST_PROF && act != navmap::TL_ST_SUMMARY && act != navmap::TL_ST_LIVE_MAP) {
+    kidBlock();
+    return;
+  }
   if (act >= navmap::TL_VIEW_BASE && act < navmap::TL_VIEW_BASE + mapframe::VIEW_COUNT) {
     if (_prefs && _prefs->map_view != act - navmap::TL_VIEW_BASE) {
       _prefs->map_view = (uint8_t)(act - navmap::TL_VIEW_BASE);
@@ -1771,6 +1844,7 @@ void UITask::navTargetsPopup() {
   toolButton(r, i18n::Join(UI_SYMBOL_PIN " ", TR("Mark here")), navmap::TL_WP_HERE, true);
   toolButton(r, i18n::Join(LV_SYMBOL_KEYBOARD " ", TR("Coordinates")), navmap::TL_WP_COORDS, false);
   lv_obj_t* list = scrollList(panel);
+  navmap::s_targets_list = list;
 
   int32_t lat = 0, lon = 0;
   bool have_pos = _core->course.currentLocation(lat, lon);
@@ -1780,7 +1854,7 @@ void UITask::navTargetsPopup() {
     else out[0] = '\0';
   };
 
-  if (_prefs && _prefs->locator_has_target) {
+  if (_core->locator.hasVisibleTarget()) {
     char sub[40];
     textfit::fmt(sub, sizeof(sub), TR("Now: %s"), _prefs->locator_label[0] ? _prefs->locator_label : TR("target"));
     listRow(list, i18n::Join(LV_SYMBOL_CLOSE "  ", TR("Clear target")), sub, onNavPick, (void*)(uintptr_t)navmap::code(navmap::T_CLEAR, 0));
@@ -1842,6 +1916,7 @@ void UITask::navWaypointsPopup() { navTargetsPopup(); }   // one list of places 
 // "50.06142, 19.93721 Name" (decimal degrees; comma or space between them; the
 // name is optional) -> a new waypoint.
 void UITask::navCoordsPopup() {
+  if (kidBlock()) return;
   if (_core->waypoints.full()) { showToast(waypointsFull()); return; }
   TextEntry t = { TR("Add by coordinates"), onNavCoordsKb };
   t.hint = "50.06142, 19.93721 Name";
@@ -1850,6 +1925,7 @@ void UITask::navCoordsPopup() {
 }
 
 void UITask::navCoordsDone(bool ok) {
+  if (ok && kidBlock()) { navClosePopup(); return; }
   if (!ok || !_nav_ta) { navWaypointsPopup(); return; }
   // parseLatLon wants "lat,lon"; accept a space too, and read what follows as
   // the name the way a [WAY] share carries it.

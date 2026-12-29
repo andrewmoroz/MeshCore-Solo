@@ -160,11 +160,25 @@ void UITask::showBackup() {
   buildBackup();
 }
 
+void UITask::backupDetach() {
+  using namespace bkview;
+  if (s_open_pw) lv_textarea_set_text(s_open_pw, "");
+  if (s_pass) lv_textarea_set_text(s_pass, "");
+  dropOpened();
+  s_pass = s_kb = s_status = s_overlay = s_go_lbl = s_open_pw = nullptr;
+  s_asking = -1;
+}
+
+void UITask::backupClearSecrets() {
+  using namespace bkview;
+  backupKeyboardHide();
+  if (s_open_pw) lv_textarea_set_text(s_open_pw, "");
+  if (s_pass) lv_textarea_set_text(s_pass, "");
+  backupTap(0);
+}
+
 void UITask::buildBackup() {
   using namespace bkview;
-  s_pass = s_kb = s_status = s_overlay = s_go_lbl = s_open_pw = nullptr;   // went with the old screen
-  s_asking = -1;
-  dropOpened();
   lv_obj_t* body = newScreen(TR("Backup"), true);
   if (!lvport::mountStorage()) {
     groupText(groupLine(group(body, nullptr), false), TR("No SD card."), TR("Put one in to save a backup on it."), theme::TEXT_MUTED);
@@ -207,6 +221,7 @@ void UITask::buildBackup() {
 
 void UITask::backupEdit() {
   using namespace bkview;
+  if (kidBlock()) return;
   if (!s_kb || !s_pass) return;
   lv_keyboard_set_textarea(s_kb, s_pass);
   fieldFocus(s_pass, true);
@@ -326,6 +341,7 @@ static uint8_t openFile(const char* file, const char* pw) {
 
 void UITask::backupSave() {
   using namespace bkview;
+  if (kidBlock()) return;
   backupKeyboardHide();
   if (!lvport::mountStorage()) { showToast(TR("No SD card.")); return; }
   char pw[PW_BUF], name[64];
@@ -350,6 +366,7 @@ void UITask::backupSave() {
 // password a new backup is saved with).
 void UITask::backupOpen(int idx) {
   using namespace bkview;
+  if (kidBlock()) return;
   if (idx < 0 || idx >= s_files_n || s_overlay) return;
   backupKeyboardHide();
   backupOpenWith(idx, "");
@@ -378,6 +395,7 @@ void UITask::backupAskPassword(int idx, bool wrong) {
 // The password popup's keyboard: Enter opens the file with it, Cancel closes.
 void UITask::backupPasswordDone(bool ok) {
   using namespace bkview;
+  if (ok && kidBlock()) ok = false;
   const int idx = s_asking;
   char pw[PW_BUF] = "";
   if (s_open_pw) {
@@ -450,8 +468,10 @@ void UITask::backupOpenWith(int idx, const char* pw) {
 // The popups' buttons: 0 Cancel / Close, 1 Restore (twice), 2 Restart.
 void UITask::backupTap(int act) {
   using namespace bkview;
+  if (act != 0 && kidBlock()) return;
   if (act == 2) { restartScreen(TR("The backup is restored.")); return; }
   if (act == 0 || !s_inner) {
+    if (s_open_pw) lv_textarea_set_text(s_open_pw, "");
     if (s_overlay) lvport::deleteLater(s_overlay);
     s_overlay = s_go_lbl = s_open_pw = nullptr;
     s_asking = -1;

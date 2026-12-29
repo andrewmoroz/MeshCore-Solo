@@ -32,6 +32,12 @@ public:
   // An SOS began or ended (the UI's own startSos() / stopSos() calls): what only
   // the frontend can rest or raise. May touch the status bar.
   virtual void onSosRunning(bool running) {}
+  // Kid mode became active (or its allowed channel changed while active): stop
+  // non-alarm buzzer melodies, hardware lights, GPS probes, and pending WiFi jobs.
+  virtual void onKidModeActivated() {}
+  // True while a background coverage upload task is alive (Core 0), so Core 1
+  // skips CoverageRecorder::tick()/startup() directory scans until it exits.
+  virtual bool coverageWorkerBusy() const { return false; }
   // The battery as the status bar shows it, for an SOS's {batt}; -1 unknown.
   virtual int battPercent() { return -1; }
   virtual void botBuzz(int seconds) {}

@@ -14,6 +14,7 @@
 #include "../GeoUtils.h"
 #include "UiEvents.h"
 #include "CourseEngine.h"
+#include "KidMode.h"
 
 class LiveShareEngine {
 public:
@@ -28,6 +29,10 @@ public:
       _track.expire((uint32_t)rtc_clock.getCurrentTime());
     }
     if (!_prefs) return;
+    // Pause silently while Kid mode blocks the configured target (preserving
+    // _was_enabled/_session_ms so expired sessions end immediately on exit
+    // without writing prefs during Kid mode).
+    if (!kidTargetAllowed()) return;
 
     // A session always ends: switch off once the chosen duration has run out.
     if (_prefs->loc_share_enabled && _was_enabled
@@ -83,20 +88,36 @@ public:
   // changed. No-op before a session has started (loop() sets the clock then).
   void restartClock() { if (_was_enabled) _session_ms = millis(); }
 
+  bool isActive() const { return _prefs && _prefs->loc_share_enabled && kidTargetAllowed(); }
+
   // Seconds left in the running session (the whole length before its first
-  // tick), 0 when sharing is off.
+  // tick), 0 when sharing is off or paused by Kid mode.
   uint32_t remainingSecs() const {
-    if (!_prefs || !_prefs->loc_share_enabled) return 0;
+    if (!isActive()) return 0;
     uint32_t total = (uint32_t)NodePrefs::locShareDurationMins(_prefs->loc_share_duration_idx) * 60UL;
     if (!_was_enabled) return total;
     uint32_t el = (uint32_t)(millis() - _session_ms) / 1000UL;
     return el >= total ? 0 : total - el;
   }
 
+  bool kidTargetAllowed() const {
+    if (!kidmode::active(_prefs)) return true;
+    if (_prefs->loc_share_target_type != 0) return kidmode::dmAllowed(_prefs);
+    ChannelDetails ch;
+    bool ch_ok = _prefs->kid_channel_idx < MAX_GROUP_CHANNELS &&
+                 the_mesh.getChannel(_prefs->kid_channel_idx, ch) && ch.name[0];
+    if (ch_ok) {
+      bool nz = false;
+      for (uint8_t b : ch.channel.secret) if (b) { nz = true; break; }
+      ch_ok = nz && kidmode::secretMatches(_prefs, ch.channel.secret);
+    }
+    return kidmode::channelAllowed(_prefs, _prefs->loc_share_channel_idx, ch_ok);
+  }
+
   // Send one [LOC] message to the configured live-share target. Returns false
-  // if the target can't be resolved (no such channel / contact).
+  // if the target can't be resolved (no such channel / contact) or blocked by Kid mode.
   bool send(int32_t lat, int32_t lon) {
-    if (!_prefs) return false;
+    if (!_prefs || !kidTargetAllowed()) return false;
     // Live Share's own scope, if set: applies to these sends only (0 = follow the
     // target's usual scope). The sends below are synchronous, so bracketing works.
     // A value past the list's end (list shrunk other than via removeScope())

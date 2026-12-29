@@ -1,5 +1,6 @@
-#include "../firmware/Harness.h"
+#include "../firmware/FakeNode.h"
 
+#include <algorithm>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -248,7 +249,7 @@ TEST(SettingsCli, OptsAllAskedAgainStartsOver) {
 // are the same strings. Like hwtest's "settings", but every choice.
 TEST(SettingsCli, EverySchemaKeyTakesEachOfItsChoices) {
   // Left alone: what moves the device's own state beyond the setting.
-  const std::set<std::string> skip = { "advert.interval", "batt.shutdown" };
+  const std::set<std::string> skip = { "advert.interval", "batt.shutdown", "lock.kid" };
   int keys = 0, choices = 0;
   for (int i = 0;; i++) {
     const std::string r = cli("optsat " + std::to_string(i));
@@ -1242,6 +1243,209 @@ TEST(Sound, AQuickMuteGoesBackToAuto) {
   EXPECT_FALSE(b.isQuiet());
   soundctl::toggle(p.get(), b, false);
   EXPECT_TRUE(b.isQuiet()) << "quiet hours again";
+}
+
+// Kid mode CLI guardrails: grouped under Display & power/DISPLAY in setup order
+// (lock.pin, lock.kid.channel, lock.kid), refuses enabling without PIN or
+// channel, refuses clearing channel to none while active, and clears kid_mode
+// when lock.pin is cleared (while preserving it on PIN rotation).
+TEST(SettingsCli, KidModeGuardrails) {
+  cli("set lock.kid off");
+  cli("set lock.kid.channel none");
+  cli("set lock.pin ");
+
+  // Contiguous grouping & exact opts format under Display & power/DISPLAY.
+  EXPECT_EQ(cli("opts lock.kid"), "> Display & power/DISPLAY|Kid mode|off|on|off");
+  std::vector<std::string> order;
+  for (int i = 0;; i++) {
+    const std::string r = cli("optsat " + std::to_string(i));
+    if (r == "No more keys") break;
+    if (r[0] != '@') continue;
+    order.push_back(r.substr(1, r.find(' ') - 1));
+  }
+  auto posOf = [&](const std::string& k) -> ptrdiff_t {
+    auto it = std::find(order.begin(), order.end(), k);
+    return it == order.end() ? -1 : it - order.begin();
+  };
+  const ptrdiff_t pin_pos = posOf("lock.pin");
+  ASSERT_GE(pin_pos, 0);
+  EXPECT_EQ(posOf("lock.kid.channel"), pin_pos + 1);
+  EXPECT_EQ(posOf("lock.kid"), pin_pos + 2);
+
+  // Invalid values refused.
+  EXPECT_EQ(cli("set lock.kid"), "Error, one of: on, off");
+  EXPECT_EQ(cli("set lock.kid maybe"), "Error, one of: on, off");
+
+  // Enabling without PIN is refused.
+  EXPECT_EQ(cli("set lock.kid on"), "Error, set Screen PIN first");
+  EXPECT_EQ(get("lock.kid"), "off");
+
+  // Enabling with PIN but no channel is refused.
+  ASSERT_EQ(cli("set lock.pin 4321"), "OK");
+  EXPECT_EQ(cli("set lock.kid on"), "Error, pick Kid channel first");
+  EXPECT_EQ(get("lock.kid"), "off");
+
+  // Picking a channel lets Kid mode enable cleanly (accepts ON/1/OFF/0).
+  ASSERT_EQ(cli("set lock.kid.channel Public"), "OK");
+  EXPECT_EQ(cli("set lock.kid 1"), "OK");
+  EXPECT_EQ(get("lock.kid"), "on");
+  EXPECT_EQ(cli("opts lock.kid"), "> Display & power/DISPLAY|Kid mode|on|on|off");
+
+  // Clearing Kid channel to none while Kid mode is active is refused.
+  EXPECT_EQ(cli("set lock.kid.channel none"), "Error, turn Kid mode off first");
+  EXPECT_EQ(cli("set lock.kid.channel NONE"), "Error, turn Kid mode off first");
+  EXPECT_EQ(get("lock.kid.channel"), "Public");
+
+  // Switching directly to another existing channel while active succeeds.
+  Frame ch{ 32, 1 };   // CMD_SET_CHANNEL slot 1 = "Camp"
+  const std::string cname = "Camp";
+  ch.insert(ch.end(), cname.begin(), cname.end());
+  ch.resize(2 + 32, 0);
+  ch.insert(ch.end(), 16, 0x77);
+  ASSERT_EQ(ask(ch), Frame{ RESP_OK });
+  EXPECT_EQ(cli("set lock.kid.channel Camp"), "OK");
+  EXPECT_EQ(get("lock.kid.channel"), "Camp");
+
+  // Invalid PIN edit refuses and leaves Kid mode intact; valid PIN rotation preserves Kid mode.
+  EXPECT_EQ(cli("set lock.pin 12"), "Error, 4 to 8 digits, or nothing for none");
+  EXPECT_EQ(get("lock.kid"), "on");
+  ASSERT_EQ(cli("set lock.pin 9876"), "OK");
+  EXPECT_EQ(get("lock.kid"), "on");
+
+  // Clearing PIN automatically turns Kid mode off cleanly.
+  ASSERT_EQ(cli("set lock.pin "), "OK");
+  EXPECT_EQ(get("lock.kid"), "off");
+  EXPECT_EQ(cli("opts lock.kid"), "> Display & power/DISPLAY|Kid mode|off|on|off");
+
+  // Now clearing Kid channel to none succeeds.
+  EXPECT_EQ(cli("set lock.kid.channel none"), "OK");
+  EXPECT_EQ(get("lock.kid.channel"), "none");
+
+  // Stale kid_mode=1 in RAM with no PIN must still report off via kidmode::active()
+  // and must not block clearing lock.kid.channel to none.
+  ASSERT_EQ(cli("set lock.kid.channel Public"), "OK");
+  the_mesh.getNodePrefs()->kid_mode = 1;
+  EXPECT_EQ(get("lock.kid"), "off");
+  EXPECT_EQ(cli("opts lock.kid"), "> Display & power/DISPLAY|Kid mode|off|on|off");
+  EXPECT_EQ(cli("set lock.kid.channel none"), "OK");
+  the_mesh.getNodePrefs()->kid_mode = 0;
+
+  // Direct lock.kid off / 0 and opts lock.kid.channel formatting.
+  EXPECT_EQ(cli("opts lock.kid.channel"), "> Display & power/DISPLAY|Kid channel|#pick|none|Public|Camp");
+  ASSERT_EQ(cli("set lock.pin 4321"), "OK");
+  ASSERT_EQ(cli("set lock.kid.channel Public"), "OK");
+  ASSERT_EQ(cli("set lock.kid on"), "OK");
+  EXPECT_EQ(cli("set lock.kid off"), "OK");
+  EXPECT_EQ(get("lock.kid"), "off");
+  ASSERT_EQ(cli("set lock.kid 1"), "OK");
+  EXPECT_EQ(cli("set lock.kid 0"), "OK");
+  EXPECT_EQ(get("lock.kid"), "off");
+
+  // Remote LoRa CLI (cliIsRemote() == true) must NOT alter lock/kid settings,
+  // inject release-build UI input (input/key/btn), send/hist, or read trusted
+  // room passwords even when USB was last active.
+  FakeNode remote(777, "RemoteAdmin");
+  remote.answer = false;
+  ASSERT_EQ(remote.add(ADV_CHAT, 0, 0, 0x10), RESP_OK);   // CONTACT_FLAG_REMOTE_CLI
+  FakeNode room(778, "ClubRoom");
+  ASSERT_EQ(room.add(ADV_ROOM), RESP_OK);
+  ASSERT_EQ(cli(("set room.pw " + room.hex(4) + ",secretpw").c_str()), "OK");
+  ASSERT_EQ(cli("set lock.kid on"), "OK");
+  sent();
+
+  auto askRemote = [&](const char* cmd, uint32_t ts) -> std::string {
+    remote.commands.clear();
+    remote.cliCmd(cmd, ts);
+    pass(800, 50);
+    remote.serve();
+    return remote.commands.empty() ? std::string() : remote.commands.back();
+  };
+  const uint32_t base_ts = deviceTime() + 10;
+  EXPECT_EQ(askRemote("set lock.kid off", base_ts + 1), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("ab|set lock.kid off", base_ts + 2), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(remote.last_tag, "ab|");
+  EXPECT_EQ(askRemote("set lock.pin ", base_ts + 3), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set lock.pin", base_ts + 4), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set lock.kid.channel none", base_ts + 5), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("input", base_ts + 6), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("key enter", base_ts + 7), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("btn click", base_ts + 8), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("hist list 0", base_ts + 9), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("send ch 0 hi", base_ts + 10), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set pages Clock,Messages", base_ts + 11), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("get room.pw.1", base_ts + 12), "Error, over USB only");
+  EXPECT_EQ(askRemote("get pin", base_ts + 13), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set pin 654321", base_ts + 14), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set bluetooth on", base_ts + 15), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote(("set room.pw " + room.hex(4) + ",pwned").c_str(), base_ts + 16), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("reboot", base_ts + 17), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("poweroff", base_ts + 18), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("get lat", base_ts + 19), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("get lon", base_ts + 20), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("gps diag", base_ts + 21), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set telemetry.loc Everyone", base_ts + 22), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("get coverage.home", base_ts + 23), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("get alert.target", base_ts + 24), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("opts contacts.favourite", base_ts + 25), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("msgs", base_ts + 26), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("compass.cal forget", base_ts + 27), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("get lock.kid", base_ts + 28), "> on");
+  EXPECT_EQ(get("lock.kid"), "on");
+
+  // Even when Kid mode is OFF, remote LoRa CLI must never read/change BLE PIN,
+  // toggle Bluetooth, overwrite saved room passwords, mutate lock/kid settings,
+  // inject UI input, read/send chat history, or change home pages.
+  ASSERT_EQ(cli("set lock.kid off"), "OK");
+  ASSERT_EQ(cli("set lock on"), "OK");
+  EXPECT_EQ(askRemote("get pin", base_ts + 29), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set pin 654321", base_ts + 30), "Error, only over USB or Bluetooth");
+  ASSERT_EQ(cli("set ble.name KeepBle"), "> BLE name is now KeepBle (reboot to apply)");
+  EXPECT_EQ(askRemote("set ble.name Spoofed", base_ts + 31), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set ble.name", base_ts + 32), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(cli("get ble.name"), "> KeepBle");
+  ASSERT_TRUE(startsWith(cli("set ble.name"), "> BLE name reset to "));
+  EXPECT_EQ(askRemote("set bluetooth on", base_ts + 33),
+            cli("get bluetooth").rfind("> ", 0) == 0 ? "Error, only over USB or Bluetooth" : "Error, not on this device");
+  EXPECT_EQ(askRemote(("set room.pw " + room.hex(4) + ",pwned").c_str(), base_ts + 34), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set lock off", base_ts + 35), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set lock.clock Compact", base_ts + 36), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set lock.pin 1234", base_ts + 37), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set lock.pin ", base_ts + 38), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set lock.kid on", base_ts + 39), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set lock.kid.channel none", base_ts + 40), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("input", base_ts + 41), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("key enter", base_ts + 42), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("btn click", base_ts + 43), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("hist list 0", base_ts + 44), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("send ch 0 hi", base_ts + 45), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("set pages Clock,Messages", base_ts + 46), "Error, only over USB or Bluetooth");
+  EXPECT_EQ(askRemote("get room.pw.1", base_ts + 47), "Error, over USB only");
+  EXPECT_EQ(get("lock"), "on");
+  ASSERT_EQ(cli("set lock off"), "OK");
+  ASSERT_EQ(cli("set lock.kid on"), "OK");
+
+  // Local CLI send to blocked channel / DM fails closed while Kid mode is on.
+  EXPECT_EQ(cli(("send dm " + remote.hex(4) + " nope").c_str()), "Error, not sent");
+  EXPECT_EQ(cli("send ch 1 nope"), "Error, not sent");
+  remote.remove();
+  room.remove();
+
+  // Batch on/off works with Kid mode setup keys.
+  ASSERT_EQ(cli("set lock.pin "), "OK");
+  ASSERT_EQ(cli("set lock.kid.channel none"), "OK");
+  ASSERT_EQ(cli("batch on"), "OK");
+  ASSERT_EQ(cli("set lock.pin 4321"), "OK");
+  ASSERT_EQ(cli("set lock.kid.channel Public"), "OK");
+  ASSERT_EQ(cli("set lock.kid on"), "OK");
+  ASSERT_EQ(cli("batch off"), "OK");
+  EXPECT_EQ(get("lock.kid"), "on");
+  ASSERT_EQ(cli("set lock.pin "), "OK");
+  ASSERT_EQ(cli("set lock.kid.channel none"), "OK");
+
+  // Clean up test channel slot 1.
+  Frame clear_ch(2 + 32 + 16, 0);
+  clear_ch[0] = 32; clear_ch[1] = 1;
+  ASSERT_EQ(ask(clear_ch), Frame{ RESP_OK });
 }
 
 FIRMWARE_TEST_MAIN()

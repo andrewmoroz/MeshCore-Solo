@@ -211,6 +211,7 @@ public:
 
   void cycleMenuValue(int sel, int dir) {
     if (sel == MI_DURATION && _cursor < _len) {
+      if (_task->kidBlock()) return;
       uint8_t p  = notePitch(_notes[_cursor]);
       uint8_t o  = noteOctave(_notes[_cursor]);
       uint8_t di = noteDurIdx(_notes[_cursor]);
@@ -218,6 +219,7 @@ public:
       _notes[_cursor] = packNote(p, o, di);
       textfit::fmt(_menu_dur_label, sizeof(_menu_dur_label), TR("Duration: %s"), soundctl::durLabel(di));
     } else if (sel == MI_BPM) {
+      if (_task->kidBlock()) return;
       if (dir > 0) { if (_bpm_idx < 4) _bpm_idx++; }
       else         { if (_bpm_idx > 0) _bpm_idx--; }
       snprintf(_menu_bpm_label, sizeof(_menu_bpm_label), "BPM: %u", soundctl::bpm(_bpm_idx));
@@ -236,11 +238,18 @@ public:
     if (_menu.active) {
       // LEFT/RIGHT -- and Enter, via VALUE_NEXT -- cycle Duration and BPM in
       // place; the menu stays open and only Back closes it.
-      if (left || right) { cycleMenuValue(_menu.selectedIndex(), right ? 1 : -1); return true; }
+      if (left || right) {
+        if (_menu.selectedIsValue()) cycleMenuValue(_menu.selectedIndex(), right ? 1 : -1);
+        return true;
+      }
       auto res = _menu.handleInput(c);
-      if (res == PopupMenu::VALUE_NEXT) { cycleMenuValue(_menu.selectedIndex(), 1); return true; }
+      if (res == PopupMenu::VALUE_NEXT) {
+        cycleMenuValue(_menu.selectedIndex(), 1); return true;
+      }
       if (res == PopupMenu::SELECTED) {
-        switch ((MenuIdx)_menu.selectedIndex()) {
+        const MenuIdx act = (MenuIdx)_menu.selectedIndex();
+        if ((act != MI_SWITCH && act != MI_DISCARD) && _task->kidBlock()) return true;
+        switch (act) {
           case MI_PLAY:
             if (_task->isMelodyPlaying()) { _task->stopMelody(); }
             else if (_len > 0) { buildRTTTL(); _task->playMelody(_play_buf); }
@@ -305,6 +314,7 @@ public:
     if (cancel)   { _task->stopMelody(); _task->leaveTool(); return true; }
     if (menu_key) { openMenu(); return true; }
     if (enter && ob) {   // a hold: edit this note (a new one on the "+")
+      if (_task->kidBlock()) return true;
       if (_cursor == _len && _len < MAX_NOTES) { _notes[_len] = packNote(1, 5, 1); _len++; clampScroll(); }
       if (_cursor < _len) { _ob_note = true; previewNote(_notes[_cursor]); }
       return true;
@@ -316,6 +326,8 @@ public:
       if (_cursor < max_cur) { _cursor++; clampScroll(); return true; }
       if (_task->oneButtonUi()) { _cursor = 0; clampScroll(); return true; }   // clicks go round
     }
+
+    if (((up || down || enter)) && _task->kidBlock()) return true;
 
     if ((up || down) && _cursor == _len && _len < MAX_NOTES) {
       _notes[_len] = packNote(1, 5, 1);

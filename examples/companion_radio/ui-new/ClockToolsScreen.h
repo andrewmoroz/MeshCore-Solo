@@ -390,15 +390,19 @@ class ClockToolsScreen : public UIScreen {
     const bool turn = keyIsPrev(c) || keyIsNext(c);
     if (_sel < SNOOZE_ROW) {
       _alarm = (uint8_t)_sel;
-      if (turn) { alarm().on ^= 1; _alarm_dirty = true; _task->onAlarmChanged(); }
-      else if (c == KEY_ENTER) { _view = V_ALARM; _sel = 0; _scroll = 0; }
+      if (turn) {
+        if (_task->kidBlock()) return true;
+        alarm().on ^= 1; _alarm_dirty = true; _task->onAlarmChanged();
+      } else if (c == KEY_ENTER) { _view = V_ALARM; _sel = 0; _scroll = 0; }
     } else if (_sel == SNOOZE_ROW) {
       if (turn || c == KEY_ENTER) {
+        if (_task->kidBlock()) return true;
         const int cnt = NodePrefs::ALARM_SNOOZE_COUNT;
         _prefs->alarm_snooze_idx = (uint8_t)((_prefs->alarm_snooze_idx + (keyIsPrev(c) ? cnt - 1 : 1)) % cnt);
         _alarm_dirty = true;
       }
     } else if (c == KEY_ENTER) {
+      if (_task->kidBlock()) return true;
       clock.cancelSnooze();
       _task->showAlert(TR("Alarm stopped"), 1500);
     }
@@ -435,6 +439,7 @@ class ClockToolsScreen : public UIScreen {
     // Settings' Keyboard Alphabet / Battery display); Enter still advances one
     // step too, for parity with those same fields.
     if (_sel == 1 && (keyIsPrev(c) || keyIsNext(c) || c == KEY_ENTER)) {
+      if (_task->kidBlock()) return true;
       int idx = NodePrefs::alarmRepeatIdxForMask(alarm().days);
       idx = keyIsPrev(c) ? (idx + NodePrefs::ALARM_REPEAT_COUNT - 1) % NodePrefs::ALARM_REPEAT_COUNT
                          : idx < NodePrefs::ALARM_REPEAT_COUNT - 1 ? idx + 1 : 0;   // "Some days" is past the last: Once after it
@@ -447,20 +452,27 @@ class ClockToolsScreen : public UIScreen {
     // Power save — flips either way rather than reserving direction for
     // "increase/decrease").
     if (_sel == 2 && (keyIsPrev(c) || keyIsNext(c) || c == KEY_ENTER)) {
+      if (_task->kidBlock()) return true;
       alarm().on ^= 1; _alarm_dirty = true; _task->onAlarmChanged();
       return true;
     }
-    if (c == KEY_ENTER && _sel == 0) { _alarm_editing = true; _alarm_cur = 0; return true; }
+    if (c == KEY_ENTER && _sel == 0) {
+      if (_task->kidBlock()) return true;
+      _alarm_editing = true; _alarm_cur = 0; return true;
+    }
     return true;
   }
 
   bool inputTimer(char c) {
+    if (c == KEY_CANCEL) { _view = V_MENU; _sel = 0; return true; }
     if (_task->isTimerRunning()) {
-      if (c == KEY_ENTER)  { _task->stopTimer(); return true; }       // stop/cancel countdown
-      if (c == KEY_CANCEL) { _view = V_MENU; _sel = 0; return true; } // keeps counting in background
+      if (c == KEY_ENTER) {
+        if (_task->kidBlock()) return true;
+        _task->stopTimer(); return true;       // stop/cancel countdown
+      }
       return true;   // any other key just forces a refresh (e-ink)
     }
-    if (c == KEY_CANCEL) { _view = V_MENU; _sel = 0; return true; }
+    if ((keyIsPrev(c) || keyIsNext(c) || c == KEY_UP || c == KEY_DOWN || c == KEY_ENTER) && _task->kidBlock()) return true;
     if (c == KEY_NEXT && _timer_cur == 5) c = KEY_ENTER;   // one button: past the last digit, start
     if (keyIsPrev(c)) { _timer_cur = (_timer_cur + 5) % 6; return true; }  // cursor ←
     if (keyIsNext(c)) { _timer_cur = (_timer_cur + 1) % 6; return true; }  // cursor →
@@ -477,11 +489,15 @@ class ClockToolsScreen : public UIScreen {
   bool inputStopwatch(char c) {
     if (c == KEY_CANCEL) { _view = V_MENU; _sel = 0; return true; }  // keeps running in background
     if (c == KEY_ENTER) {
+      if (_task->kidBlock()) return true;
       if (_sw_running) { _sw_accum_ms += (uint32_t)(uptimeMillis() - _sw_start_ms); _sw_running = false; }
       else             { _sw_start_ms = uptimeMillis(); _sw_running = true; }
       return true;
     }
-    if ((c == KEY_UP || c == KEY_DOWN) && !_sw_running) { _sw_accum_ms = 0; return true; }
+    if ((c == KEY_UP || c == KEY_DOWN) && !_sw_running) {
+      if (_task->kidBlock()) return true;
+      _sw_accum_ms = 0; return true;
+    }
     return true;   // other keys just refresh the readout
   }
 
@@ -508,6 +524,7 @@ class ClockToolsScreen : public UIScreen {
 public:
   // One button: the alarm's time and the timer's duration are digit editors.
   EditMode editMode() override {
+    if (_task->kidModeActive()) return EDIT_NONE;
     if (_view == V_ALARM && _alarm_editing) return EDIT_DIGITS;
     if (_view == V_TIMER && !_task->isTimerRunning()) return EDIT_DIGITS;
     return EDIT_NONE;
@@ -519,6 +536,7 @@ public:
     _view = V_MENU; _sel = 0; _scroll = 0;
     _timer_cur = 0;
     _alarm_editing = false;
+    _alarm_dirty = false;
   }
 
   int render(DisplayDriver& display) override {

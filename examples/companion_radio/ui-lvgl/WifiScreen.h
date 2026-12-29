@@ -25,6 +25,7 @@ static void wifiForgetLook(lv_obj_t* b, bool armed) {
   lv_label_set_text(lv_obj_get_child(b, 0), armed ? TR("Forget?") : LV_SYMBOL_TRASH);
 }
 static void onWifiForget(lv_event_t* e) {
+  if (s_ui->kidBlock()) return;
   lv_obj_t* b = (lv_obj_t*)lv_event_get_current_target(e);
   if (s_wifi_forget_btn != b) {
     if (s_wifi_forget_btn) wifiForgetLook(s_wifi_forget_btn, false);
@@ -44,6 +45,11 @@ static void wifiHint(char* sub, size_t n) {
 }
 static void onWifiAllowed(lv_event_t* e) {
   lv_obj_t* sw = (lv_obj_t*)lv_event_get_target(e);
+  if (s_ui->kidBlock()) {
+    if (lvport::wifiAllowed()) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    return;
+  }
   s_ui->wifiSetAllowed(lv_obj_has_state(sw, LV_STATE_CHECKED));
   char sub[48];
   wifiHint(sub, sizeof(sub));
@@ -150,6 +156,7 @@ static void wifiRebuild(UITask* ui, lv_obj_t*& body) {
 }
 
 void UITask::wifiEdit(lv_obj_t* ta) {
+  if (kidBlock()) return;
   if (!_wifi_kb) return;
   fieldFocus(_wifi_ssid, false);
   fieldFocus(_wifi_pass, false);
@@ -180,18 +187,25 @@ static void wifiRow(lv_obj_t* body) {
                  [](lv_event_t* e) { (void)e; s_ui->showWifi(); });
 }
 
-void UITask::wifiSetAllowed(bool on) {
+void UITask::wifiSetAllowed(bool on, bool from_ui) {
+  if (from_ui && kidBlock()) {
+    if (quickPanelOpen()) quickPanelRefresh();
+    return;
+  }
   lvport::setWifiAllowed(on);
-  if (!on) {
-    if (mapview::s_dl.active()) mapDownloadStop();
-    if (_wifi_scanning) { _wifi_scanning = false; lvport::netEnd(); }
+  if (!on) stopAllWifiUsers();
+  else if (_screen == SCR_MAP) {
+    mapLiveBegin();
+    if (!_asleep && !locked()) layoutMap();
   }
 }
 
 void UITask::wifiScan() {
+  if (kidBlock()) return;
   if (_wifi_scanning) return;
   if (!lvport::wifiAllowed()) { lv_label_set_text(_wifi_status, TR("Turn WiFi on first.")); return; }
   if (wifiInUse()) { lv_label_set_text(_wifi_status, TR("WiFi busy (a download or an update) - try later.")); return; }
+  wifiPreemptPassive();
   lvport::scanStart();
   _wifi_scanning = true;
   lv_label_set_text(_wifi_status, i18n::Join(LV_SYMBOL_REFRESH "  ", TR("Scanning...")));
@@ -200,31 +214,45 @@ void UITask::wifiScan() {
 // A just-saved network, joined once to check the password: connected, turned
 // away (the password, most likely: the saved list is as before, the form keeps
 // it to fix) or not found (kept: maybe it's just out of range now).
-static char s_wifi_test_ssid[33], s_wifi_test_pass[65];
 static const uint32_t WIFI_TEST_MS = 15000;
 
-static void wifiTestPoll(UITask* ui, bool in_use) {
+void UITask::cancelWifiScanAndTest() {
+  const bool had_wifi = _wifi_scanning || s_wifi_test_ms != 0;
+  if (!had_wifi) return;
+  _wifi_scanning = false;
+  s_wifi_test_ms = 0;
+  memset(s_wifi_test_pass, 0, sizeof(s_wifi_test_pass));
+  lvport::wifiClearKept();
+  if (_screen == SCR_WIFI && _wifi_status) lv_label_set_text(_wifi_status, "");
+  wifiReleaseIfIdle();
+}
+
+static void wifiTestPoll(UITask* ui) {
   if (!s_wifi_test_ms) return;
   int ns = lvport::netState();
   bool timed_out = millis() - s_wifi_test_ms > WIFI_TEST_MS;
   if (ns != lvport::NET_UP && ns != lvport::NET_FAILED && !timed_out) return;
   s_wifi_test_ms = 0;
+  // Latch before wifiReleaseIfIdle(): netEnd() tears down STA and clears WL_NO_SSID_AVAIL.
+  const bool not_found = lvport::netNotFound();
   char msg[128];
   if (ns == lvport::NET_UP) {
     textfit::fmt(msg, sizeof(msg), i18n::Join(LV_SYMBOL_OK "  ", TR("Connected to %s - password OK.")), s_wifi_test_ssid);
-  } else if (lvport::netNotFound()) {
+  } else if (not_found) {
     textfit::fmt(msg, sizeof(msg), TR("Saved. %s isn't in range now - the password is checked when it is."), s_wifi_test_ssid);
   } else {
     lvport::wifiPutBack();
     textfit::fmt(msg, sizeof(msg), i18n::Join(LV_SYMBOL_WARNING "  ", TR("%s turned the password down - not saved.")), s_wifi_test_ssid);
   }
+  lvport::wifiClearKept();
   // Connected: kept on until the clock has heard from the network (or
   // half a minute), see wifiClockTick(); else the radio goes now.
   if (ns == lvport::NET_UP) ui->wifiClockHold();
-  else if (!in_use) lvport::netEnd();
-  bool failed = ns != lvport::NET_UP && !lvport::netNotFound();
+  else ui->wifiReleaseIfIdle();
+  const bool failed = ns != lvport::NET_UP && !not_found;
   ui->showWifi();   // the saved list may have changed
   ui->wifiTestShow(msg, failed ? s_wifi_test_ssid : nullptr, s_wifi_test_pass);
+  memset(s_wifi_test_pass, 0, sizeof(s_wifi_test_pass));
 }
 
 void UITask::wifiTestShow(const char* msg, const char* ssid, const char* pass) {
@@ -241,7 +269,7 @@ void UITask::wifiTestShow(const char* msg, const char* ssid, const char* pass) {
 }
 
 void UITask::pollWifiScan() {
-  wifiTestPoll(this, wifiInUse());
+  wifiTestPoll(this);
   if (!_wifi_scanning || !_wifi_list) return;
   int n = lvport::scanResults(s_wifi_names, lvport::WIFI_SCAN_MAX);
   if (n < 0) return;
@@ -263,10 +291,11 @@ void UITask::pollWifiScan() {
   }
   if (n > 0) lv_obj_set_hidden(_wifi_list, false);
   setText(_wifi_status, n > 0 ? TR("Tap a network, then enter its password.") : TR("No networks found."));
-  if (!wifiInUse()) lvport::netEnd();   // the scan switched the radio on
+  wifiReleaseIfIdle();   // the scan switched the radio on
 }
 
 void UITask::wifiPick(int idx) {
+  if (kidBlock()) return;
   if (idx < 0 || idx >= lvport::WIFI_SCAN_MAX) return;
   lv_textarea_set_text(_wifi_ssid, s_wifi_names[idx]);
   const lvport::WifiNet* w = lvport::wifiSaved(lvport::wifiFind(s_wifi_names[idx]));
@@ -276,6 +305,7 @@ void UITask::wifiPick(int idx) {
 }
 
 void UITask::wifiOpenSaved(int idx) {
+  if (kidBlock()) return;
   const lvport::WifiNet* w = lvport::wifiSaved(idx);
   if (!w) return;
   lv_textarea_set_text(_wifi_ssid, w->ssid);
@@ -285,31 +315,47 @@ void UITask::wifiOpenSaved(int idx) {
 }
 
 void UITask::wifiForget(int idx) {
+  if (kidBlock()) return;
   const lvport::WifiNet* w = lvport::wifiSaved(idx);
+  char forgot[33] = "";
+  if (w) snprintf(forgot, sizeof(forgot), "%s", w->ssid);
   char msg[96];
-  textfit::fmt(msg, sizeof(msg), TR("Forgot %s"), w ? w->ssid : "");
+  textfit::fmt(msg, sizeof(msg), TR("Forgot %s"), forgot);
+  cancelWifiScanAndTest();
   lvport::forgetWifi(idx);
+  if (lvport::wifiSavedCount() == 0 || lvport::netUsingSsid(forgot)) stopAllWifiUsers();
+  syncLiveWifi();
   wifiRebuild(this, _body);
   showToast(msg);
 }
 
 void UITask::wifiSave() {
+  if (kidBlock()) return;
   const char* ssid = lv_textarea_get_text(_wifi_ssid);
   const char* pass = lv_textarea_get_text(_wifi_pass);
   if (!ssid[0]) { lv_label_set_text(_wifi_status, TR("Enter a network name.")); return; }
-  snprintf(s_wifi_test_ssid, sizeof(s_wifi_test_ssid), "%s", ssid);
-  snprintf(s_wifi_test_pass, sizeof(s_wifi_test_pass), "%s", pass);
+  char ssid_buf[33], pass_buf[65];
+  snprintf(ssid_buf, sizeof(ssid_buf), "%s", ssid);
+  snprintf(pass_buf, sizeof(pass_buf), "%s", pass);
+  cancelWifiScanAndTest();   // stop any prior scan/test before taking the rollback snapshot
   lvport::wifiKeep();
-  lvport::saveWifi(s_wifi_test_ssid, s_wifi_test_pass);
+  lvport::saveWifi(ssid_buf, pass_buf);
+  mapview::s_dl.liveEnd();
   wifiKeyboardHide();
   wifiRebuild(this, _body);
   // Then joined once, to check the password -- unless WiFi is off or busy.
   char msg[128];
   if (!lvport::wifiAllowed() || wifiInUse()) {
-    textfit::fmt(msg, sizeof(msg), TR("Saved %s"), s_wifi_test_ssid);
+    lvport::wifiClearKept();
+    memset(pass_buf, 0, sizeof(pass_buf));
+    textfit::fmt(msg, sizeof(msg), TR("Saved %s"), ssid_buf);
     showToast(msg);
     return;
   }
+  snprintf(s_wifi_test_ssid, sizeof(s_wifi_test_ssid), "%s", ssid_buf);
+  snprintf(s_wifi_test_pass, sizeof(s_wifi_test_pass), "%s", pass_buf);
+  memset(pass_buf, 0, sizeof(pass_buf));
+  wifiPreemptPassive();
   lvport::netEnd();   // a scan might have left the radio on
   lvport::netJoin(s_wifi_test_ssid, s_wifi_test_pass);
   s_wifi_test_ms = (millis() - 1) | 1;   // never 0, never ahead of millis()
@@ -342,14 +388,23 @@ static uint32_t s_ntp_hold_for = WIFI_CLOCK_HOLD_MS;
 static bool s_ntp_hold_up = false;    // the held connection was up at some point
 static bool s_ntp_boot_done = false;  // the boot-time join made (or not needed)
 void UITask::wifiClockHold() { _ntp_hold_ms = (millis() - 1) | 1; s_ntp_hold_for = WIFI_CLOCK_HOLD_MS; s_ntp_hold_up = true; }
+bool UITask::wifiClockJoining() const { return _ntp_hold_ms != 0 && !s_ntp_hold_up; }
+
+void UITask::wifiClockCancelPending() {
+  const bool had_hold = _ntp_hold_ms != 0;
+  _ntp_hold_ms = 0;
+  if (_ntp_on) { _ntp_on = false; lvport::ntpStop(); }
+  (void)lvport::ntpTake();
+  if (had_hold) wifiReleaseIfIdle();
+}
 
 void UITask::wifiClockTick() {
   static Every next;
   static uint32_t ref_wall = 0, ref_ms = 0;
   static bool first = false;
   if (!next.due(1000)) return;
-  const bool idle = !wifiInUse() && !mapview::s_dl.liveNet() && !_wifi_scanning && !s_wifi_test_ms;
-  if (!s_ntp_boot_done && !_ntp_hold_ms && millis() > WIFI_CLOCK_BOOT_MS && lvport::wifiAllowed() && idle &&
+  const bool others_idle = !wifiInUse() && !mapview::s_dl.liveNet() && !_wifi_scanning && !s_wifi_test_ms;
+  if (!kidModeActive() && !s_ntp_boot_done && !wifiAnyUser() && millis() > WIFI_CLOCK_BOOT_MS && lvport::wifiAllowed() &&
       lvport::netRadio() != lvport::NET_UP) {
     char ssid[33], pass[65];
     if (lvport::loadWifi(ssid, sizeof(ssid), pass, sizeof(pass))) {
@@ -361,28 +416,29 @@ void UITask::wifiClockTick() {
     }
   }
   bool join_failed = false;   // a join in progress: its scan picks the network
-  if (_ntp_hold_ms && !s_ntp_hold_up && idle) join_failed = lvport::netState() == lvport::NET_FAILED;
+  if (_ntp_hold_ms && !s_ntp_hold_up && others_idle) join_failed = lvport::netState() == lvport::NET_FAILED;
   const bool up = lvport::netRadio() == lvport::NET_UP;
   if (up) s_ntp_hold_up = true;
-  if (up != _ntp_on) {
-    _ntp_on = up;
-    if (up) lvport::ntpStart(); else lvport::ntpStop();
-    first = up;
+  const bool want_ntp = up && !kidModeActive() && lvport::wifiAllowed();
+  if (want_ntp != _ntp_on) {
+    _ntp_on = want_ntp;
+    if (want_ntp) lvport::ntpStart(); else lvport::ntpStop();
+    first = want_ntp;
   }
   const uint32_t t = lvport::ntpTake();
   const bool held = _ntp_hold_ms != 0;
-  if (t > 1700000000UL) {
+  if (t > 1700000000UL && !kidModeActive() && lvport::wifiAllowed()) {
     const uint32_t now = rtc_clock.getCurrentTime();
     if (t > now + 1 || now > t + 1) rtc_clock.setCurrentTime(t);   // a clock chip: SNTP set only the system time
     const uint32_t was = ref_wall + (millis() - ref_ms) / 1000;
     const bool moved = t > was + 2 || was > t + 2;
     if (first && !_asleep && (moved || (held && s_ntp_hold_for == WIFI_CLOCK_HOLD_MS))) showToast(moved ? TR("Clock set from the network") : TR("Clock checked: on time"));
     first = false;
+    s_ntp_boot_done = true;   // the clock is set this boot: no join for it
   }
-  if (t > 1700000000UL) s_ntp_boot_done = true;   // the clock is set this boot: no join for it
-  if (held && (t > 1700000000UL || (s_ntp_hold_up && !up) || join_failed || millis() - _ntp_hold_ms > s_ntp_hold_for)) {
+  if (held && (kidModeActive() || !lvport::wifiAllowed() || t > 1700000000UL || (s_ntp_hold_up && !up) || join_failed || millis() - _ntp_hold_ms > s_ntp_hold_for)) {
     _ntp_hold_ms = 0;
-    if (idle) lvport::netEnd();
+    wifiReleaseIfIdle();
   }
   ref_wall = rtc_clock.getCurrentTime();
   ref_ms = millis();

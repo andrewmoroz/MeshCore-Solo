@@ -727,6 +727,16 @@ struct NodePrefsFields {
   // ui-new: 0 = big clock + date + unread pill, 1 = compact clock with the
   // clock fields as rows below. The L2 has its own lock screen.
   uint8_t  lock_compact;
+  // Kid mode (ui-core/KidMode.h): settings and tools stay visible (read-only),
+  // DMs/rooms and every channel other than kid_channel_idx are disabled.
+  // Turning it off asks for lock_screen_password. 0 = off (default).
+  uint8_t  kid_mode;
+  // Allowed channel slot while kid_mode is on; NO_CHANNEL = none (fails
+  // closed: no channel may send or receive). [del->onChannelRemoved]
+  uint8_t  kid_channel_idx;
+  // 31-bit FNV-1a hash (1..0x7FFFFFFF, 0 = unset) of the assigned Kid channel's
+  // 32-byte secret, guarding against split-FS resets or slot shifts on boot.
+  uint32_t kid_channel_hash;
   // Settings > Contacts > "Channel order": how the channel lists are sorted
   // (after favourites, when those go first): 0 = as the slots are (default),
   // 1 = latest message first, 2 = by name. See chanctl::order().
@@ -1168,7 +1178,10 @@ class NodePrefs : public NodePrefsFields, public ConfigSerializer {
     s.def("on", cov_on); s.def("home_r", cov_home_r); s.def("home_lat", cov_home_lat); s.def("home_lon", cov_home_lon);
     s.def("auto", cov_auto);
   }
-  void lockSolo(Section& s) { s.hex("hash", lock_screen_password); s.hex("salt", lock_screen_password_salt); }
+  void lockSolo(Section& s) {
+    s.hex("hash", lock_screen_password); s.hex("salt", lock_screen_password_salt);
+    s.def("kid", kid_mode); s.def("kid_ch", kid_channel_idx); s.def("kid_ch_h", kid_channel_hash);
+  }
 #ifdef ENABLE_WIFI_INTERFACE
   void wifiKeys(Section& s) {
     s.def("ssid", wifi_ssid, sizeof(wifi_ssid));

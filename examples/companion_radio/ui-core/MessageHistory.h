@@ -513,17 +513,26 @@ public:
     }
   }
 
+  void cancelPendingDmResends() {
+    for (int i = 0; i < _dm_hist_count; i++) {
+      DmHistEntry& e = _dm_hist[(_dm_hist_head + i) % DM_HIST_MAX];
+      if (e.outgoing && e.ack_status == ACK_PENDING) {
+        e.resends_left = 0;
+      }
+    }
+  }
+
   // Periodic resend driver for outgoing DMs whose ACK deadline lapsed with no
   // ACK: resend with the next attempt# (reusing the original timestamp so the
-  // recipient dedups) while resends remain, else mark it failed (✗). The last
-  // resend floods.
-  void tickDmResends() {
+  // recipient dedups) while resends remain and TX is allowed, else mark it
+  // failed (✗). The last resend floods.
+  void tickDmResends(bool allow_tx = true) {
     uint32_t now = millis();
     for (int i = 0; i < _dm_hist_count; i++) {
       DmHistEntry& e = _dm_hist[(_dm_hist_head + i) % DM_HIST_MAX];
       if (!e.outgoing || e.ack_status != ACK_PENDING) continue;
       if ((int32_t)(now - e.ack_deadline_ms) < 0) continue;   // still waiting
-      if (e.resends_left == 0) { failDm(e); continue; }
+      if (e.resends_left == 0 || !allow_tx) { failDm(e); continue; }
       ContactInfo c;
       if (!contactByPrefix(e.prefix, c)) { failDm(e); continue; }
       // Last attempt over a direct path that went unanswered every time: drop
